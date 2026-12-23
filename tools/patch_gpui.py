@@ -707,6 +707,7 @@ struct WindowInvalidatorInner {"""),
     mupdf_book_style()
     mupdf_combo_labels()
     mupdf_soft_hyphen()
+    mupdf_vietnamese_marks()
     mupdf_epub_hash_names()
     mupdf_comic_pages()
 
@@ -1887,6 +1888,116 @@ def mupdf_soft_hyphen() -> None:
         "							c = 0xAD; /* Kitab: a soft break, not a printed hyphen. */\n")
     path.write_text(s, encoding="utf8", newline="")
     print("patched MuPDF: soft hyphens in page text")
+
+
+def mupdf_vietnamese_marks() -> None:
+    """Keep a Latin base and its combining marks in the same font. A missing
+    Vietnamese precomposed glyph must fall back as a whole grapheme, not
+    leave its accents behind in a separate, unanchored shaping run."""
+    path = ROOT / "vendor" / "mupdf-sys-0.8.0" / "mupdf" / "source" / "html" / "html-layout.c"
+    s = path.read_text(encoding="utf8")
+    for old, new in [
+        ("	fz_font *next_font;\n", "	fz_font *next_font;\n\tfz_font *cluster_font; /* Kitab */\n"),
+        ("	walker->next_font = NULL;\n", "	walker->next_font = NULL;\n\twalker->cluster_font = NULL; /* Kitab */\n"),
+        ("static int walk_string(string_walker *walker)\n", """/* Kitab: keep canonical combining marks in Unicode order, at most eight. */
+static int kitab_add_mark(int *marks, int *n, int m)
+{
+	int cls = ucdn_get_combining_class(m), j = *n;
+	if (!cls || j == 8)
+		return 0;
+	++*n;
+	while (j > 0 && ucdn_get_combining_class(marks[j-1]) > cls)
+	{
+		marks[j] = marks[j-1];
+		--j;
+	}
+	marks[j] = m;
+	return 1;
+}
+
+/* Kitab: if the base face lacks a composed Latin glyph, let the fallback
+ * shape the base and all its combining marks together. The source remains
+ * unchanged; HarfBuzz still supplies the original Unicode in the text layer. */
+static fz_font *kitab_cluster_font(string_walker *walker, int c, const char *s)
+{
+	fz_context *ctx = walker->ctx;
+	fz_font *font;
+	uint32_t composed = c, next, a, b;
+	int marks[8], base_marks[8], n = 0, bn = 0, i, m;
+
+	if (walker->script != UCDN_SCRIPT_LATIN || (unsigned char)*s < 0x80)
+		return NULL;
+	fz_chartorune(&m, s);
+	if (!ucdn_get_combining_class(m))
+		return NULL;
+	while (composed >= 0x80 && ucdn_decompose(composed, &a, &b))
+	{
+		if (b)
+		{
+			if (bn == (int)nelem(base_marks))
+				return NULL;
+			base_marks[bn++] = b;
+		}
+		composed = a;
+	}
+	for (i = bn - 1; i >= 0; --i)
+		if (!kitab_add_mark(marks, &n, base_marks[i]))
+			return NULL;
+	while (*s)
+	{
+		s += fz_chartorune(&m, s);
+		if (!ucdn_get_combining_class(m))
+			break;
+		if (!kitab_add_mark(marks, &n, m))
+			return NULL;
+	}
+	if (!n)
+		return NULL;
+	for (i = 0; i < n; ++i)
+	{
+		if (!ucdn_compose(&next, composed, marks[i]))
+			return NULL;
+		composed = next;
+	}
+	if (fz_encode_character(ctx, walker->base_font, composed))
+		return walker->base_font;
+	if (fz_encode_character_with_fallback(ctx, walker->base_font, composed, walker->script, walker->language, &font) &&
+		fz_encode_character(ctx, font, c))
+		return font;
+	return NULL;
+}
+
+static int walk_string(string_walker *walker)
+"""),
+        ("	int quickshape;\n\tchar lang[8];", "	int quickshape, has_marks = 0; /* Kitab */\n\tchar lang[8];"),
+        ("""		walker->s += fz_chartorune(&c, walker->s);
+		(void)fz_encode_character_with_fallback(ctx, walker->base_font, c, walker->script, walker->language, &walker->next_font);
+		if (walker->next_font != walker->font)""", """		walker->s += fz_chartorune(&c, walker->s);
+		if (walker->script == UCDN_SCRIPT_LATIN && c >= 0x300 && ucdn_get_combining_class(c))
+		{
+			has_marks = 1;
+			if (walker->cluster_font)
+				walker->next_font = walker->cluster_font;
+			else
+				(void)fz_encode_character_with_fallback(ctx, walker->base_font, c, walker->script, walker->language, &walker->next_font);
+		}
+		else
+		{
+			walker->cluster_font = kitab_cluster_font(walker, c, walker->s);
+			if (walker->cluster_font)
+				walker->next_font = walker->cluster_font;
+			else
+				(void)fz_encode_character_with_fallback(ctx, walker->base_font, c, walker->script, walker->language, &walker->next_font);
+		}
+		if (walker->next_font != walker->font)"""),
+        ("if (walker->script <= 3 && !walker->rtl && !fz_font_flags(walker->font)->has_opentype)",
+         "if (walker->script <= 3 && !walker->rtl && !has_marks && !fz_font_flags(walker->font)->has_opentype)"),
+    ]:
+        if s.count(old) != 1:
+            sys.exit(f"html-layout.c: patch anchor not found: {old!r}")
+        s = s.replace(old, new)
+    path.write_text(s, encoding="utf8", newline="")
+    print("patched MuPDF: Latin combining marks stay with their base")
 
 
 def mupdf_combo_labels() -> None:

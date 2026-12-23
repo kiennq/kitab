@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Fallback fonts for text a document doesn't carry fonts for: EPUB, FB2,
-//! MOBI and TXT in non-Latin scripts, and PDFs with unembedded CJK fonts.
+//! Fallback fonts for glyphs a document's fonts lack: EPUB, FB2, MOBI and
+//! TXT in non-Latin scripts or extended Latin (including Vietnamese), and
+//! PDFs with unembedded CJK fonts.
 //!
 //! MuPDF's own Noto fonts are left out for size, and font-kit's system lookup
 //! took 23 s to lay out a small EPUB (it enumerates every installed font on
@@ -255,6 +256,7 @@ mod tests {
     #[test]
     fn scripts_map_to_needs() {
         assert_eq!(need_for(UCDN_SCRIPT_BENGALI, 0), Need::Indic("bn"));
+        assert_eq!(need_for(UCDN_SCRIPT_LATIN, 0), Need::Latin);
         // Each Indic script asks for its own font on Linux.
         for (script, lang) in [
             (UCDN_SCRIPT_GUJARATI, "gu"),
@@ -282,6 +284,7 @@ mod tests {
             Need::Arabic,
             Need::Hebrew,
             Need::Indic("bn"),
+            Need::Latin,
             Need::ChineseSimplified,
             Need::Japanese,
             Need::Korean,
@@ -290,6 +293,21 @@ mod tests {
             assert!(
                 load(&path, index).is_some(),
                 "{need:?}: {path:?} does not load"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_latin_fallback_covers_vietnamese() {
+        let font = SystemFallback
+            .load_fallback_font(UCDN_SCRIPT_LATIN, 0, FontHints::default())
+            .expect("Windows Latin fallback font");
+        for c in "ăđếộựỷ\u{306}\u{301}\u{302}\u{309}\u{31b}\u{323}".chars() {
+            assert!(
+                font.encode_character(c as i32).unwrap() > 0,
+                "U+{:04X}",
+                c as u32
             );
         }
     }
