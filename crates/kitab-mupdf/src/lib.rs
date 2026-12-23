@@ -198,7 +198,7 @@ impl Engine {
     /// PLAN.md §3.1 suggests [`Engine::default_threads`].
     pub fn new(threads: usize) -> Engine {
         let threads = threads.max(1);
-        // Books in non-Latin scripts need the system's fonts (fonts.rs).
+        // Books whose fonts lack glyphs need the system's fonts (fonts.rs).
         fonts::install();
         // CBR, CB7 and DjVu draw through a handler of Kitab's own: added
         // before any worker opens a document (MuPDF's list isn't locked).

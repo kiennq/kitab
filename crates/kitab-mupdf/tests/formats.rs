@@ -1148,6 +1148,131 @@ fn latin_letters_the_book_face_lacks_are_drawn() {
     }
 }
 
+/// The glyphs of Vietnamese (including stacked accents and decomposed input)
+/// must not silently turn into the base letter or a missing glyph.
+#[cfg(windows)]
+#[test]
+fn vietnamese_diacritics_are_drawn_from_the_windows_font_fallback() {
+    use kitab_core::{BookFace, BookLayout, BookStyle, TilePx};
+
+    const GLYPHS: [(char, char, &str); 6] = [
+        ('a', 'ă', "a\u{306}"),
+        ('d', 'đ', "đ"),
+        ('e', 'ế', "e\u{302}\u{301}"),
+        ('o', 'ộ', "o\u{323}\u{302}"),
+        ('u', 'ự', "u\u{323}\u{31b}"),
+        ('y', 'ỷ', "y\u{309}"),
+    ];
+
+    fn pixels(id: kitab_mupdf::DocId, page: u32, text: &str) -> (usize, usize, Vec<u8>) {
+        let bitmap = render(
+            id,
+            page,
+            3.0,
+            Some(TilePx {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 240,
+            }),
+        );
+        let mut ink = Vec::new();
+        for (i, px) in bitmap.bgra.as_chunks::<4>().0.iter().enumerate() {
+            let x = i as u32 % bitmap.width;
+            let y = i as u32 / bitmap.width;
+            if px[0] < 240 {
+                ink.push((x, y, px[0]));
+            }
+        }
+        assert!(!ink.is_empty(), "{text:?} is blank");
+        let left = ink.iter().map(|p| p.0).min().unwrap();
+        let top = ink.iter().map(|p| p.1).min().unwrap();
+        let right = ink.iter().map(|p| p.0).max().unwrap();
+        let bottom = ink.iter().map(|p| p.1).max().unwrap();
+        let width = (right - left + 1) as usize;
+        let height = (bottom - top + 1) as usize;
+        let mut out = vec![255; width * height];
+        for (x, y, shade) in ink {
+            out[(y - top) as usize * width + (x - left) as usize] = shade;
+        }
+        (width, height, out)
+    }
+
+    let mut cases = Vec::new();
+    for (base, composed, decomposed) in GLYPHS {
+        cases.extend([
+            base.to_string(),
+            composed.to_string(),
+            decomposed.to_string(),
+        ]);
+    }
+    let extra = [
+        ("o\u{302}\u{323}", "ộ"),
+        ("ô\u{323}", "ộ"),
+        ("ó\u{31b}", "ớ"),
+        ("ă\u{301}", "ắ"),
+        ("ê\u{301}", "ế"),
+    ];
+    for (text, composed) in extra {
+        cases.extend([text.to_string(), composed.to_string()]);
+    }
+    let chapters: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (format!("c{i}.xhtml"), format!("<p>{text}</p>")))
+        .collect();
+    let chapters: Vec<_> = chapters
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    let path = epub_of("vi-rendering", &chapters);
+    for (face, prefix) in [
+        (BookFace::Book, "book"),
+        (BookFace::Serif, "serif"),
+        (BookFace::Sans, "sans"),
+    ] {
+        let layout = BookLayout {
+            style: BookStyle {
+                face,
+                ..BookStyle::DEFAULT
+            },
+            ..BookLayout::DEFAULT
+        };
+        let (id, _) = engine().open_with(&path, None, layout).unwrap();
+        for (i, (base, composed, decomposed)) in GLYPHS.into_iter().enumerate() {
+            let page = (i * 3) as u32;
+            let base_pixels = pixels(id, page, &base.to_string());
+            let composed_pixels = pixels(id, page + 1, &composed.to_string());
+            assert!(
+                composed_pixels != base_pixels,
+                "{prefix}: {composed} is only {base}"
+            );
+            let decomposed_pixels = pixels(id, page + 2, decomposed);
+            assert!(
+                decomposed_pixels != base_pixels,
+                "{prefix}: {decomposed:?} is only {base}"
+            );
+            if decomposed != composed.to_string() {
+                assert!(
+                    decomposed_pixels == composed_pixels,
+                    "{prefix}: {decomposed:?} does not look like {composed}"
+                );
+            }
+        }
+        let last = (GLYPHS.len() * 3) as u32;
+        for (i, (text, composed)) in extra.into_iter().enumerate() {
+            let page = last + (2 * i) as u32;
+            assert_eq!(engine().page_plain_text(id, page).unwrap().trim(), text);
+            assert!(
+                pixels(id, page, text) == pixels(id, page + 1, composed),
+                "{prefix}: {text:?} does not look like {composed}"
+            );
+        }
+        engine().close(id);
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// GitHub #220: a book set in a font of the reader's own, bold and italic
 /// too. One that isn't installed leaves the book as it is. (As with the
 /// presets, a font the book gives in a `style` attribute stays.)
