@@ -1,8 +1,7 @@
 name: Release
 
-# A v* tag builds every download and publishes the release (modelled on the
-# Porter app's). Run it by hand with dry_run to build the downloads as
-# workflow artifacts only, without touching releases.
+# A v* tag or manual run publishes the Windows portable zip and Linux AppImage.
+# A manual dry run only builds workflow artifacts.
 on:
   push:
     tags:
@@ -12,7 +11,7 @@ on:
       dry_run:
         description: Build the downloads as workflow artifacts; don't publish
         type: boolean
-        default: true
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,22 +20,40 @@ jobs:
   # One draft release, made before any build starts, so the parallel builds
   # upload into the same release.
   create-release:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || !inputs.dry_run
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
       release_id: ${{ steps.create.outputs.id }}
+      tag_id: ${{ steps.create.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Create the draft release
         id: create
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || format('{0}.{1}', github.ref_name, github.run_number) }}
         run: |
+          TAG=${TAG//\//-}
           VERSION=${TAG#v}
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then prerelease=true; fi
+          if tagged=$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null) && [ "$tagged" != "${{ github.sha }}" ]; then
+            echo "::error::$TAG already points to another commit."
+            exit 1
+          fi
+          ID=""
+          if existing=$(gh release view "$TAG" --json databaseId,isDraft --jq '[.databaseId,.isDraft] | @tsv' 2>/dev/null); then
+            IFS=$'\t' read -r ID draft <<< "$existing"
+            if [ "$draft" = "false" ]; then
+              echo "::error::$TAG is already published."
+              exit 1
+            fi
+          fi
           NOTES=$(sed -n "/## \[$VERSION\]/,/## \[/p" CHANGELOG.md | sed '$d' | tail -n +2)
           if [ -z "$NOTES" ]; then
             NOTES="See CHANGELOG.md for details."
@@ -47,21 +64,26 @@ jobs:
           ## Downloads
           | System | File |
           |---|---|
-          | Windows (Intel, AMD) | \`Kitab_${VERSION}_x64_setup.exe\` installs for everyone on the computer, in Program Files (Windows asks for administrator permission). \`Kitab_${VERSION}_x64_portable.zip\` runs without installing. |
-          | Windows on Arm | The x64 downloads; Windows runs them through its emulation. |
-          | macOS, Apple silicon | \`Kitab_${VERSION}_aarch64.dmg\` |
-          | macOS, Intel | \`Kitab_${VERSION}_x86_64.dmg\` |
-          | Linux | \`.flatpak\`, \`.AppImage\`, \`.deb\` (Debian, Ubuntu), \`.rpm\` (Fedora, openSUSE) or \`.tar.gz\` (unpack it and run \`./install.sh\`). x86_64, and aarch64 except the Flatpak. |
-
-          Or with a package manager: \`brew install --cask t21dev/tap/kitab\` on macOS; \`scoop bucket add t21dev https://github.com/t21dev/scoop-bucket\` and then \`scoop install t21dev/kitab\` on Windows.
+          | Windows x64 (also runs on Windows on Arm) | \`Kitab_${VERSION}_x64_portable.zip\` runs without installing. |
+          | Linux x86_64 | \`Kitab_${VERSION}_x86_64.AppImage\` |
 
           ## Unsigned builds
-          These downloads aren't code-signed yet. On Windows, SmartScreen may say "Windows protected your PC": choose More info, then Run anyway. On macOS, if the first launch says Kitab is damaged or can't be verified, run \`xattr -cr /Applications/Kitab.app\` in Terminal once; or try to open it, then choose Open Anyway in System Settings › Privacy & Security (macOS 15 and later; on macOS 14 and earlier, right-click Kitab in Applications and choose Open). Check any download against the SHA-256 checksums at the end of these notes.
+          These downloads aren't code-signed yet. On Windows, SmartScreen may say "Windows protected your PC": choose More info, then Run anyway.
           EOF
-          ID=$(gh api -X POST "repos/${{ github.repository }}/releases" \
-            -f tag_name="$TAG" -f name="Kitab Reader $VERSION" \
-            -F draft=true -F prerelease=false -F body=@body.md --jq .id)
+          if [ -n "${ID:-}" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/releases/$ID" \
+              -f target_commitish="${{ github.sha }}" -F prerelease="$prerelease" -F body=@body.md --jq .id
+            gh api --paginate "repos/${{ github.repository }}/releases/$ID/assets?per_page=100" --jq '.[] | .id' |
+              while IFS= read -r asset; do
+                if [ -n "$asset" ]; then gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$asset"; fi
+              done
+          else
+            ID=$(gh api -X POST "repos/${{ github.repository }}/releases" \
+              -f tag_name="$TAG" -f target_commitish="${{ github.sha }}" -f name="Kitab Reader $VERSION" \
+              -F draft=true -F prerelease="$prerelease" -F body=@body.md --jq .id)
+          fi
           echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     needs: create-release
@@ -71,11 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows x64 (Windows on Arm runs it too), macOS Apple silicon and
-        # Intel, Linux x86_64 and aarch64 (Ubuntu 22.04: the oldest glibc
-        # GitHub still offers). Windows on Arm's own build is msstore-arm64
-        # below, for the Store only until it has proved itself.
-        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-22.04, ubuntu-22.04-arm]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -102,12 +120,11 @@ jobs:
       - name: Version
         id: v
         shell: bash
+        env:
+          TAG: ${{ needs.create-release.outputs.tag_id || (github.event_name == 'push' && github.ref_name || format('{0}.{1}', github.ref_name, github.run_number)) }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev" >> "$GITHUB_OUTPUT"
-          fi
+          TAG=${TAG//\//-}
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       # Windows: C runtime linked in (no VC++ Redistributable needed). Builds
       # the kitab command (kitab-cli) too: bin\kitab.exe on Windows.
       - name: Build
@@ -116,369 +133,57 @@ jobs:
         if: runner.os == 'Windows'
         run: python tools/check_imports.py target/release/kitab.exe target/release/kitab_shell.dll target/release/kitab-cli.exe
       - name: Package
-        run: python tools/package.py ${{ steps.v.outputs.version }}
-      - name: Installer (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-          $arch = if ("${{ runner.arch }}" -eq "ARM64") { "arm64" } else { "x64" }
-          & $iscc "/DAppVersion=${{ steps.v.outputs.version }}" "/DArch=$arch" "/DSourceDir=..\..\dist\Kitab" packaging\windows\kitab.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # The Microsoft Store package: uploaded in Partner Center by hand (the
-      # Store signs it), so it's a workflow artifact, not a release download.
-      - name: Store package (Windows)
-        if: runner.os == 'Windows'
-        # The GitHub downloads above never wait on the Store package.
-        continue-on-error: true
-        run: |
-          python -m pip install --quiet pillow
-          python tools/package_msix.py ${{ steps.v.outputs.version }}
-      - name: Store package artifact (Windows)
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: kitab-msstore
-          path: dist/*.msix
-          # Shows as a failed step when there's no package (1.1.0's manifest
-          # error went unnoticed as a warning); the release still goes on.
-          if-no-files-found: error
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python -c "import sys; sys.path.insert(0, 'tools'); import package; package.DIST.mkdir(exist_ok=True); package.appimage(sys.argv[1], package.system_tree())" "$VERSION"
+          else
+            python tools/package.py "$VERSION"
+          fi
       - name: Collect downloads
         shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
           mkdir -p out
-          cp dist/*.zip dist/*.exe dist/*.dmg dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.AppImage dist/*.AppImage.zsync out/ 2>/dev/null || true
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "dist/Kitab_${VERSION}_x64_portable.zip" out/
+          else
+            cp "dist/Kitab_${VERSION}_x86_64.AppImage" out/
+          fi
           ls -la out
       - name: Artifacts (dry run)
-        if: github.event_name != 'push'
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         uses: actions/upload-artifact@v7
         with:
           name: kitab-${{ matrix.os }}
           path: out/*
-      - name: Upload to the release
-        if: github.event_name == 'push'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for f in out/*; do
-            name=$(basename "$f")
-            gh api -X POST "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ needs.create-release.outputs.release_id }}/assets?name=$name" \
-              -H "Content-Type: application/octet-stream" --input "$f" --jq .name
-          done
-
-  # A .flatpak bundle, built from source and offline in Flathub's own
-  # builder image, the way Flathub builds it.
-  flatpak:
-    needs: create-release
-    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
-      # The runner's preinstalled tools, mounted to be deleted: the SDK, LLVM
-      # and the Rust build don't fit beside them.
-      options: >-
-        --privileged
-        -v /usr/share/dotnet:/hostfree/dotnet
-        -v /usr/local/lib/android:/hostfree/android
-        -v /opt/ghc:/hostfree/ghc
-        -v /opt/hostedtoolcache:/hostfree/toolcache
-    steps:
-      - name: Free disk space
-        run: |
-          rm -rf /hostfree/dotnet/* /hostfree/android/* /hostfree/ghc/* /hostfree/toolcache/* || true
-          df -h / | tail -1
-      - uses: actions/checkout@v7
-      - name: Patched gpui and offline crate sources
-        run: |
-          python3 tools/patch_gpui.py
-          python3 -c "import aiohttp, tomlkit" 2>/dev/null || python3 -m pip install --quiet aiohttp tomlkit || dnf install -y python3-aiohttp python3-tomlkit
-          sh packaging/flatpak/generate-sources.sh
-      - name: Build the Flatpak
-        run: |
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak-builder --user --install-deps-from=flathub --repo=repo --force-clean \
-            --disable-rofiles-fuse build-dir packaging/flatpak/dev.t21.kitab.yml
-          if [ "${{ github.event_name }}" = "push" ]; then VERSION=${GITHUB_REF_NAME#v}; else VERSION=dev; fi
-          echo "BUNDLE=Kitab_${VERSION}_x86_64.flatpak" >> "$GITHUB_ENV"
-          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-            repo "Kitab_${VERSION}_x86_64.flatpak" dev.t21.kitab
-      - name: Artifact (dry run)
-        if: github.event_name != 'push'
-        uses: actions/upload-artifact@v7
-        with:
-          name: kitab-flatpak
-          path: ${{ env.BUNDLE }}
-      - name: Upload to the release
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          curl -fsS -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/octet-stream" \
-            --data-binary "@$BUNDLE" \
-            "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ needs.create-release.outputs.release_id }}/assets?name=$BUNDLE"
-
-  # Every build uploaded: SHA-256 sums beside the downloads and at the end
-  # of the notes, then publish.
-  # The Microsoft Store package for Windows on Arm (ARM64), uploaded in
-  # Partner Center beside the x64 one. A job of its own that may fail: nothing
-  # waits on it, so it never holds up or changes the GitHub downloads, the x64
-  # Store package, Homebrew, Scoop or the website. MuPDF builds for ARM64
-  # through the mupdf-sys copy tools/patch_gpui.py makes (mupdf-rs#277).
-  msstore-arm64:
-    needs: create-release
-    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
-    runs-on: windows-11-arm
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          architecture: arm64
-      - uses: dtolnay/rust-toolchain@stable
-      # bindgen needs libclang. Installed only if the runner hasn't got it.
-      - name: LLVM and an ARM64 Python
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
-            $msi = "$env:RUNNER_TEMP\llvm.msi"
-            Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-woa64.msi" -OutFile $msi
-            Start-Process msiexec.exe -Wait -ArgumentList "/i `"$msi`" /qn"
-          }
-          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
-          rustc -vV | Select-String host
-          python -c "import platform, sys; m = platform.machine(); print(m); sys.exit(m != 'ARM64')"
-      - name: Patched gpui and mupdf-sys
-        run: python tools/patch_gpui.py
-      - uses: swatinem/rust-cache@v2
-        with:
-          key: release-arm64
-      - name: Version
-        id: v
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev" >> "$GITHUB_OUTPUT"
-          fi
-      # mupdf-sys picks MSBuild's toolset by Visual Studio version and only
-      # knows VS 2022 (v143); with the runner's VS 2026 it falls back to
-      # VS 2019's v142, whose ARM64 compiler lacks _CountOneBits64, which the
-      # Windows SDK's winnt.h needs (C3861 in HarfBuzz and Tesseract).
-      - name: Build
-        env:
-          MUPDF_MSVC_PLATFORM_TOOLSET: v145
-        run: python tools/build_release.py
-      - name: No Visual C++ runtime needed
-        run: python tools/check_imports.py target/release/kitab.exe target/release/kitab_shell.dll target/release/kitab-cli.exe
-      - name: Package
-        run: python tools/package.py ${{ steps.v.outputs.version }}
-      # package_msix.py takes the architecture from kitab.exe and stops if a
-      # binary in the package is built for another one.
-      - name: Store package
-        run: |
-          python -m pip install --quiet pillow
-          python tools/package_msix.py ${{ steps.v.outputs.version }}
-      - name: Store package artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: kitab-msstore-arm64
-          path: dist/*_arm64.msix
-          if-no-files-found: error
-
-  publish:
-    needs: [create-release, build, flatpak]
-    # Publish what was built even if one system's build failed; its file is
-    # simply missing and can be added to the release later.
-    if: always() && github.event_name == 'push' && needs.create-release.result == 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checksums and publish
+      - name: Upload and publish
+        if: github.event_name == 'push' || !inputs.dry_run
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           ID: ${{ needs.create-release.outputs.release_id }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.create-release.outputs.tag_id }}
         run: |
-          mkdir dl
-          gh api "repos/$REPO/releases/$ID/assets" --paginate --jq '.[] | "\(.id)\t\(.name)"' |
-            while IFS=$'\t' read -r asset name; do
-              [ "$name" = "SHA256SUMS.txt" ] && continue
-              gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$asset" > "dl/$name"
-            done
-          (cd dl && sha256sum -- * | sort -k2) > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          # A re-run (one system's build re-run after the rest published)
-          # replaces the old list rather than failing on it.
-          OLD=$(gh api "repos/$REPO/releases/$ID/assets" --paginate --jq '.[] | select(.name == "SHA256SUMS.txt") | .id')
-          if [ -n "$OLD" ]; then
-            gh api -X DELETE "repos/$REPO/releases/assets/$OLD"
-          fi
-          gh api -X POST "https://uploads.github.com/repos/$REPO/releases/$ID/assets?name=SHA256SUMS.txt" \
-            -H "Content-Type: text/plain" --input SHA256SUMS.txt --jq .name
-          # The notes without a checksum list from an earlier run, then this one.
-          gh api "repos/$REPO/releases/$ID" --jq .body | sed '/^## SHA-256 checksums$/,$d' > body.md
-          printf '\n## SHA-256 checksums\n\n```\n%s\n```\n' "$(cat SHA256SUMS.txt)" >> body.md
-          gh api -X PATCH "repos/$REPO/releases/$ID" -f tag_name="$TAG" -F body=@body.md \
-            -F draft=false -f make_latest=true --jq .html_url
-
-  # The website follows the release: the changelog, privacy page and shortcut
-  # lists are synced into the `landing` branch, which Cloudflare Workers Builds
-  # deploys on every push, so kitab.t21.dev/latest.json (which the app's
-  # update check asks alongside GitHub's rate-limited API) names the new
-  # version once the release is out.
-  website:
-    needs: [publish]
-    # always(): a build that failed or was cancelled (a runner that never
-    # came) mustn't hold these back once the release is published.
-    if: always() && github.event_name == 'push' && needs.publish.result == 'success' && !contains(github.ref_name, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: landing
-          fetch-depth: 0
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      # Synced from the release tag, not main: a release can be cut from
-      # another branch, and main then still holds the previous version.
-      - name: Sync from the release tag
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
-          npm ci
-          npm run sync -- "$TAG"
-          if git diff --quiet; then
-            echo "The site already has this release's content"
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -am "chore: sync content for $TAG"
-            git push origin HEAD:landing
-          fi
-
-  # The Homebrew cask (t21dev/homebrew-tap) follows the release at once, so
-  # `brew upgrade` sees it within minutes instead of waiting for the tap's
-  # six-hourly autobump PR. HOMEBREW_TAP_TOKEN: a token that can push to the
-  # tap (classic, public_repo scope).
-  homebrew:
-    needs: [publish]
-    # always(): a build that failed or was cancelled (a runner that never
-    # came) mustn't hold these back once the release is published.
-    if: always() && github.event_name == 'push' && needs.publish.result == 'success' && !contains(github.ref_name, '-')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Update the cask
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN isn't set; the tap's autobump will catch up instead"
-            exit 0
-          fi
-          # A secret pasted with a trailing newline breaks the clone URL.
-          TAP_TOKEN=$(printf '%s' "$TAP_TOKEN" | tr -d '[:space:]')
-          VERSION="${TAG#v}"
-          gh release download "$TAG" -R "$REPO" -p SHA256SUMS.txt
-          sum() { awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' SHA256SUMS.txt; }
-          ARM=$(sum "Kitab_${VERSION}_aarch64.dmg")
-          INTEL=$(sum "Kitab_${VERSION}_x86_64.dmg")
-          if [ ${#ARM} -ne 64 ] || [ ${#INTEL} -ne 64 ]; then
-            echo "::warning::A macOS disk image is missing from the release; the cask is left as it is"
-            exit 0
-          fi
-          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/t21dev/homebrew-tap.git" tap
-          cd tap
-          sed -E -i \
-            -e "s/^(  version \")[^\"]+\"/\1${VERSION}\"/" \
-            -e "s/(arm: +\")[0-9a-f]{64}\"/\1${ARM}\"/" \
-            -e "s/(intel: +\")[0-9a-f]{64}\"/\1${INTEL}\"/" \
-            Casks/kitab.rb
-          grep -q "version \"${VERSION}\"" Casks/kitab.rb
-          grep -q "$ARM" Casks/kitab.rb
-          grep -q "$INTEL" Casks/kitab.rb
-          if git diff --quiet; then
-            echo "The cask already has $VERSION"
-            exit 0
-          fi
-          git diff
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "kitab ${VERSION}"
-          git push origin HEAD
-
-  # The Scoop manifest (t21dev/scoop-bucket) follows the release at once
-  # rather than at the bucket's next hourly Excavator run. The token is
-  # SCOOP_BUCKET_TOKEN, or HOMEBREW_TAP_TOKEN when that one can push to the
-  # bucket too (a classic token with public_repo scope can).
-  scoop:
-    needs: [publish]
-    if: always() && github.event_name == 'push' && needs.publish.result == 'success' && !contains(github.ref_name, '-')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Update the manifest
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$BUCKET_TOKEN" ]; then
-            echo "::warning::No token for the Scoop bucket; its hourly Excavator will catch up instead"
-            exit 0
-          fi
-          BUCKET_TOKEN=$(printf '%s' "$BUCKET_TOKEN" | tr -d '[:space:]')
-          VERSION="${TAG#v}"
-          ZIP="Kitab_${VERSION}_x64_portable.zip"
-          gh release download "$TAG" -R "$REPO" -p SHA256SUMS.txt
-          HASH=$(awk -v f="$ZIP" '$2 == f || $2 == "*" f { print $1 }' SHA256SUMS.txt)
-          if [ ${#HASH} -ne 64 ]; then
-            echo "::warning::$ZIP is missing from the release; the manifest is left as it is"
-            exit 0
-          fi
-          if ! git clone --depth 1 "https://x-access-token:${BUCKET_TOKEN}@github.com/t21dev/scoop-bucket.git" bucket; then
-            echo "::warning::Couldn't reach the Scoop bucket with this token; its hourly Excavator will catch up instead"
-            exit 0
-          fi
-          cd bucket
-          URL="https://github.com/${REPO}/releases/download/${TAG}/${ZIP}"
-          jq --indent 4 --arg v "$VERSION" --arg u "$URL" --arg h "$HASH" \
-            '.version = $v | .architecture."64bit".url = $u | .architecture."64bit".hash = $h' \
-            bucket/kitab.json > kitab.json.new
-          mv kitab.json.new bucket/kitab.json
-          if git diff --quiet; then
-            echo "The manifest already has $VERSION"
-            exit 0
-          fi
-          git diff
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "kitab: Update to version ${VERSION}"
-          if ! git push origin HEAD; then
-            echo "::warning::This token can't push to the Scoop bucket; its hourly Excavator will catch up instead"
+          for f in out/*; do
+            name=$(basename "$f")
+            gh api "repos/$REPO/releases/$ID/assets" --paginate --jq '.[] | "\(.id)\t\(.name)"' |
+              while IFS=$'\t' read -r asset existing; do
+                if [ "$existing" = "$name" ]; then
+                  gh api -X DELETE "repos/$REPO/releases/assets/$asset"
+                fi
+              done
+            gh api -X POST "https://uploads.github.com/repos/$REPO/releases/$ID/assets?name=$name" \
+              -H "Content-Type: application/octet-stream" --input "$f" --jq .name
+          done
+          if [ "$(gh api "repos/$REPO/releases/$ID" --jq .draft)" = "true" ]; then
+            latest=true
+            if [[ "$TAG" == *-* ]]; then latest=false; fi
+            gh api -X PATCH "repos/$REPO/releases/$ID" -f tag_name="$TAG" \
+              -F draft=false -f make_latest="$latest" --jq .html_url || \
+              [ "$(gh api "repos/$REPO/releases/$ID" --jq .draft)" = "false" ]
           fi
