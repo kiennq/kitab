@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux packages (GPUI's windowing and fonts; clang for bindgen)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev libzstd-dev
+      # The patched gpui (ADR 0002) lives in the git-ignored vendor/ folder.
+      - name: Patched gpui
+        run: python tools/patch_gpui.py
+      - uses: swatinem/rust-cache@v2
+      # The thumbnail provider's tests run the real kitab.exe (Windows).
+      - name: Build kitab for the provider tests
+        if: runner.os == 'Windows'
+        run: cargo build -p kitab
+      - name: Test
+        run: cargo test --workspace
