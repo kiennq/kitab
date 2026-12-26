@@ -53,6 +53,9 @@ an environment switch to turn it off so it can still be benchmarked:
           next page) the menu could take the letter while it is being typed.
   Align   Centred and right-aligned text is hit-tested where it's drawn
           (TextLayout::index_for_position undoes each row's shift).
+  Batches Letters are sorted by the texture they're on, not by a tile number that
+          repeats across textures: with many documents opened there are several
+          textures, and nearly every letter became a draw call of its own.
   Pixels  RenderImage::kitab_husk: an image that is only on the GPU. Once a page
           has been uploaded its pixels in RAM are let go and a husk (same id and
           size, no bytes) stands in for it. Painting a husk whose texture is
@@ -699,6 +702,7 @@ struct WindowInvalidatorInner {"""),
     mac_pinch_patch()
     password_store_patch()
     prompt_wrap_patch()
+    ellipsis_patch()
     print(f"patched gpui copy: {DEST}")
     xim_ctext_fix()
     mupdf_sys_arm64()
@@ -706,9 +710,11 @@ struct WindowInvalidatorInner {"""),
     mupdf_shared_store()
     mupdf_book_style()
     mupdf_combo_labels()
+    mupdf_list_highlights()
     mupdf_soft_hyphen()
     mupdf_vietnamese_marks()
     mupdf_epub_hash_names()
+    mupdf_link_margins()
     mupdf_comic_pages()
 
 
@@ -748,6 +754,65 @@ def password_store_patch() -> None:
 
 /// TestPlatform implements the Platform trait for use in tests.
 """),
+    ])
+
+
+def ellipsis_patch() -> None:
+    """A label too long for its place ends in "…" (`text_ellipsis`). GPUI
+    measures it whole first and kept that, so the end was just clipped."""
+    edit("src/elements/text.rs", [
+        ("""                if let Some(text_layout) = element_state.0.borrow().as_ref()
+                    && text_layout.size.is_some()
+                    && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                {
+                    return text_layout.size.unwrap();
+                }
+""",
+         """                // Kitab patch: a line first measured whole is cut when it's
+                // then given less room (the whole one was kept, clipped and
+                // with no "…").
+                if let Some(text_layout) = element_state.0.borrow().as_ref()
+                    && text_layout.size.is_some()
+                    && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && (wrap_width.is_some()
+                        || truncate_width.is_none()
+                        || truncate_width == text_layout.kitab_truncate)
+                {
+                    return text_layout.size.unwrap();
+                }
+                let kitab_truncate = truncate_width;
+                // Kitab patch: only when it's too long as drawn: adding up
+                // its characters, as `truncate_line` does, comes out wider
+                // than a kerned line, which cut text that fits.
+                let truncate_width = truncate_width.filter(|room| {
+                    wrap_width.is_some()
+                        || window
+                            .text_system()
+                            .shape_text(text.clone(), font_size, &runs, None, None)
+                            .map_or(true, |lines| {
+                                lines.iter().any(|l| l.width().ceil() > room.ceil())
+                            })
+                });
+                let mut runs = runs.clone();
+"""),
+        ("""                        wrap_width,
+                        size: Some(Size::default()),""",
+         """                        wrap_width,
+                        kitab_truncate,
+                        size: Some(Size::default()),"""),
+        ("""                    wrap_width,
+                    size: Some(size),""",
+         """                    wrap_width,
+                    kitab_truncate,
+                    size: Some(size),"""),
+        ("""        let mut runs = if let Some(runs) = runs {""",
+         """        let runs = if let Some(runs) = runs {"""),
+        ("""    wrap_width: Option<Pixels>,
+    size: Option<Size<Pixels>>,""",
+         """    wrap_width: Option<Pixels>,
+    /// Kitab patch: the room a single line was cut to.
+    kitab_truncate: Option<Pixels>,
+    size: Option<Size<Pixels>>,"""),
     ])
 
 
@@ -1465,11 +1530,14 @@ def scene_backport() -> None:
         kitab_sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
         kitab_sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
+        // Kitab: by texture, not by tile. A tile's number is its place in its
+        // own texture, so text spread over several came out interleaved, and
+        // each change of texture is a draw call: hundreds a frame.
         kitab_sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.tile_id.0)
+            (sprite.order, sprite.tile.texture_id.index)
         });
         kitab_sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.tile_id.0)
+            (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
     }
@@ -1537,6 +1605,37 @@ mod kitab_sort_tests {
             kitab_sort_in_place(&mut v, keys, |p| (p.0, p.1));
             assert_eq!(v, expected, "len {len}");
         }
+    }
+
+    /// Text spread over three atlas textures draws in three calls.
+    #[test]
+    fn letters_batch_by_texture() {
+        use super::*;
+        use crate::{AtlasTextureKind, TileId, point, size};
+        let mut scene = Scene::default();
+        for i in 0..900u32 {
+            let at = point(ScaledPixels((i % 30) as f32 * 20.0), ScaledPixels((i / 30) as f32 * 20.0));
+            let bounds = Bounds::new(at, size(ScaledPixels(10.0), ScaledPixels(10.0)));
+            scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: Hsla::default(),
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index: i % 3,
+                        kind: AtlasTextureKind::Monochrome,
+                    },
+                    tile_id: TileId(i / 3),
+                    padding: 0,
+                    bounds: Default::default(),
+                },
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        scene.finish();
+        assert_eq!(scene.batches().count(), 3);
     }
 }
 """
@@ -2034,6 +2133,183 @@ def mupdf_combo_labels() -> None:
     print("patched MuPDF: a drop-down shows its labels")
 
 
+def mupdf_list_highlights() -> None:
+    """MuPDF drew a list box as its options alone, so nothing on the page said
+    which ones were chosen (its own "TODO: Highlight selected items"). Each
+    chosen option (/V, one or several) now sits on the light blue bar other
+    readers use, and a long list is drawn from its first chosen option when
+    none would show. Options and values inherited from the field count too."""
+    path = ROOT / "vendor" / "mupdf-sys-0.8.0" / "mupdf" / "source" / "pdf" / "pdf-appearance.c"
+    s = path.read_text(encoding="utf8")
+    edits = [
+        ("""static void
+pdf_write_tx_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+	const fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res,
+	const char *text, int ff)
+{
+""", r"""/* Kitab: a list box's options as drawn, from option `first` on. */
+typedef struct
+{
+	pdf_obj *opt, *value;
+	int first;
+} kitab_list;
+
+static const char *
+kitab_list_option(fz_context *ctx, pdf_obj *opt, int i, int shown)
+{
+	pdf_obj *item = pdf_array_get(ctx, opt, i);
+	if (!pdf_is_array(ctx, item))
+		return pdf_to_text_string(ctx, item);
+	if (shown && pdf_array_len(ctx, item) < 2)
+		shown = 0;
+	return pdf_array_get_text_string(ctx, item, shown);
+}
+
+static int
+kitab_list_chosen(fz_context *ctx, pdf_obj *opt, pdf_obj *value, int i)
+{
+	const char *name = kitab_list_option(ctx, opt, i, 0);
+	int k, n = pdf_array_len(ctx, value);
+	if (pdf_is_string(ctx, value))
+		return !strcmp(name, pdf_to_text_string(ctx, value));
+	for (k = 0; k < n; ++k)
+		if (!strcmp(name, pdf_array_get_text_string(ctx, value, k)))
+			return 1;
+	return 0;
+}
+
+#define KITAB_LIST_LEADING 1.116f
+
+/* The bars behind the chosen options, on the lines write_variable_text
+ * gives them (a long option wraps). */
+static void
+kitab_list_bars(fz_context *ctx, fz_buffer *buf, const kitab_list *list,
+	fz_text_language lang, const char *fontname, float size, float w, float h, float b)
+{
+	int i, n = pdf_array_len(ctx, list->opt);
+	float inner_h = h - b * 4, inner_w = w - b * 4;
+	float leading, baseline, y;
+	fz_font *font;
+
+	if (size == 0)
+		size = 12;
+	leading = baseline = size * KITAB_LIST_LEADING;
+	if (baseline + 0.2f * size > inner_h)
+		baseline = inner_h - 0.2f * size;
+	/* The top of the first line. */
+	y = b * 2 + inner_h - baseline + leading - 0.25f * size;
+
+	font = fz_new_base14_font(ctx, full_font_name(&fontname));
+	fz_try(ctx)
+	{
+		fz_append_string(ctx, buf, "q\n0.6 0.757 0.855 rg\n");
+		for (i = list->first; i < n && y > 0; ++i)
+		{
+			const char *a = kitab_list_option(ctx, list->opt, i, 1);
+			const char *end;
+			int lines = 0;
+			while (*a)
+			{
+				break_string(ctx, lang, font, size, a, &end, inner_w);
+				if (end <= a)
+					break;
+				a = end;
+				++lines;
+			}
+			if (lines == 0)
+				lines = 1;
+			if (kitab_list_chosen(ctx, list->opt, list->value, i))
+				fz_append_printf(ctx, buf, "%g %g %g %g re\nf\n",
+					b, y - lines * leading, w - b * 2, lines * leading);
+			y -= lines * leading;
+		}
+		fz_append_string(ctx, buf, "Q\n");
+	}
+	fz_always(ctx)
+		fz_drop_font(ctx, font);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+}
+
+static void
+pdf_write_tx_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+	const fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res,
+	const char *text, int ff, const kitab_list *list)
+{
+"""),
+        ("""			ds = ds_buf;
+		}
+	}
+	if (rc)
+	{
+		fz_try(ctx)
+			write_rich_content(ctx, annot, buf, res, rc ? rc : text, ds, size, w, h, b * 2,
+				(ff & PDF_TX_FIELD_IS_MULTILINE));
+""", """			ds = ds_buf;
+		}
+	}
+	/* Kitab: text laid out by the HTML engine breaks its lines its own way,
+	 * so its list goes without bars rather than with misplaced ones. */
+	if (list && !rc)
+		kitab_list_bars(ctx, buf, list, lang, font, size, w, h, b);
+	if (rc)
+	{
+		fz_try(ctx)
+			write_rich_content(ctx, annot, buf, res, rc ? rc : text, ds, size, w, h, b * 2,
+				(ff & PDF_TX_FIELD_IS_MULTILINE));
+"""),
+        ("bbox, matrix, res, value, 0);", "bbox, matrix, res, value, 0, NULL);"),
+        ("bbox, matrix, res, text, ff);", "bbox, matrix, res, text, ff, NULL);"),
+        ("""			pdf_obj *opt = pdf_dict_get(ctx, annot->obj, PDF_NAME(Opt));
+			int i = pdf_dict_get_int(ctx, annot->obj, PDF_NAME(TI));
+			int n = pdf_array_len(ctx, opt);
+			/* TODO: Scrollbar */
+			/* TODO: Highlight selected items */
+			if (i < 0)
+				i = 0;
+			for (; i < n; ++i)
+			{
+""", """			pdf_obj *opt = pdf_dict_get_inheritable(ctx, annot->obj, PDF_NAME(Opt));
+			int i = pdf_to_int(ctx, pdf_dict_get_inheritable(ctx, annot->obj, PDF_NAME(TI)));
+			int n = pdf_array_len(ctx, opt);
+			kitab_list list = { opt, pdf_dict_get_inheritable(ctx, annot->obj, PDF_NAME(V)), 0 };
+			const char *font;
+			float size, color[4], h;
+			int k, rows, colors;
+			/* TODO: Scrollbar */
+			if (i < 0)
+				i = 0;
+			/* Kitab: start at the first chosen option when none shows. */
+			pdf_annot_default_appearance(ctx, annot, &font, &size, &colors, color);
+			k = pdf_dict_get_int(ctx, pdf_dict_get(ctx, annot->obj, PDF_NAME(MK)), PDF_NAME(R)) % 180;
+			h = (k ? rect->x1 - rect->x0 : rect->y1 - rect->y0) - 4 * pdf_annot_border_width(ctx, annot);
+			rows = fz_maxi(1, (int)(h / ((size > 0 ? size : 12) * KITAB_LIST_LEADING)));
+			for (k = i; k < n && k - i < rows; ++k)
+				if (kitab_list_chosen(ctx, opt, list.value, k))
+					break;
+			if (k >= n || k - i >= rows)
+				for (k = 0; k < n; ++k)
+					if (kitab_list_chosen(ctx, opt, list.value, k))
+					{
+						i = fz_maxi(0, fz_mini(k, n - rows));
+						break;
+					}
+			list.first = i;
+			for (; i < n; ++i)
+			{
+"""),
+        ("""				fz_string_from_buffer(ctx, text), PDF_TX_FIELD_IS_MULTILINE);
+""", """				fz_string_from_buffer(ctx, text), PDF_TX_FIELD_IS_MULTILINE, &list);
+"""),
+    ]
+    for old, new in edits:
+        if s.count(old) != 1:
+            sys.exit(f"pdf-appearance.c: patch anchor not found (list box): {old[:60]!r}")
+        s = s.replace(old, new)
+    path.write_text(s, encoding="utf8", newline="")
+    print("patched MuPDF: a list box shows its chosen options")
+
+
 def mupdf_epub_hash_names() -> None:
     """A chapter's path arrives URL-decoded, so splitting a link at its first
     "#" cut "C# guide.xhtml" in two (GitHub #144). The chapter is the longest
@@ -2065,6 +2341,38 @@ def mupdf_epub_hash_names() -> None:
         sys.exit("epub-doc.c: patch anchor not found: epub_resolve_link")
     path.write_text(s.replace(old, new), encoding="utf8", newline="")
     print("patched MuPDF: '#' in an EPUB chapter's name")
+
+
+def mupdf_link_margins() -> None:
+    """A link into a book is resolved to its element's place in the text, but
+    not down by the page's top margin, so it lands a line or two (more with
+    wide margins) above it. That suits a jump, and every place kept so far,
+    but a note's preview then took the wrong note (GitHub #101). The margin
+    goes with the target as its zoom, which books don't use; doc.rs adds it
+    for the note alone."""
+    html = ROOT / "vendor" / "mupdf-sys-0.8.0" / "mupdf" / "source" / "html"
+    files = {
+        "epub-doc.c": [
+            ('\t\t\t\t\treturn fz_make_link_dest_xyz(i, page, 0, y - page * ph, 0);\n',
+             '\t\t\t\t\treturn fz_make_link_dest_xyz(i, page, 0, y - page * ph, margin);\n'),
+            ('\t\t\t\tfz_drop_html(ctx, html);\n\t\t\t\tif (y >= 0)\n',
+             '\t\t\t\tmargin = html->page_margin[T];\n\t\t\t\tfz_drop_html(ctx, html);\n\t\t\t\tif (y >= 0)\n'),
+            ('\t\t\t\tfloat y;\n\t\t\t\tfz_html *html = epub_get_laid_out_html(ctx, doc, ch);\n',
+             '\t\t\t\tfloat y, margin; /* Kitab: see mupdf_link_margins in tools/patch_gpui.py */\n\t\t\t\tfz_html *html = epub_get_laid_out_html(ctx, doc, ch);\n'),
+        ],
+        "html-doc.c": [
+            ('\t\t\treturn fz_make_link_dest_xyz(0, page, 0, y - page * doc->html->page_h, 0);\n',
+             '\t\t\t/* Kitab: see mupdf_link_margins in tools/patch_gpui.py */\n\t\t\treturn fz_make_link_dest_xyz(0, page, 0, y - page * doc->html->page_h, doc->html->page_margin[T]);\n'),
+        ],
+    }
+    for name, edits in files.items():
+        s = (html / name).read_text(encoding="utf8")
+        for old, new in edits:
+            if s.count(old) != 1:
+                sys.exit(f"{name}: patch anchor not found (link margins): {old[:60]!r}")
+            s = s.replace(old, new)
+        (html / name).write_text(s, encoding="utf8", newline="")
+    print("patched MuPDF: a book's links carry the page margin")
 
 
 def mupdf_comic_pages() -> None:

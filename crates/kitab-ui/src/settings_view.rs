@@ -10,9 +10,10 @@ use crate::shell::Workspace;
 use crate::style::{Style, hsla};
 use crate::tooltip::Tip;
 use gpui::{
-    AnyElement, App, BoxShadow, ElementId, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, div, img, point, prelude::FluentBuilder, px, relative, svg,
+    AnimationExt, AnyElement, App, BoxShadow, ElementId, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, img, point,
+    prelude::FluentBuilder, px, relative, svg,
 };
 use kitab_theme::{Accent, AccentPreset, Appearance, Density, Theme, hue_swatch};
 
@@ -746,6 +747,16 @@ fn appearance(
                     st,
                     change(ws, |s: &mut Style| s.tab_count = !s.tab_count),
                 ),
+                st,
+            )).child(well_row(
+                "Limit open tabs",
+                "One more closes the tab you used longest ago. Pinned tabs and tabs with unsaved changes stay.",
+                limit_control("tab-limit", st.tab_limit, |s| &mut s.tab_limit, ws, st),
+                st,
+            )).child(well_row(
+                "Limit remembered tabs",
+                "How many come back when Kitab starts: pinned tabs and the ones you used last.",
+                limit_control("tab-memory", st.tab_memory, |s| &mut s.tab_memory, ws, st),
                 st,
             )),
             st,
@@ -1818,10 +1829,39 @@ fn text_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
     well_row("Font", "", pick, st)
 }
 
-/// Markdown typeface › Other font: any font on the computer. Shown in that
-/// font once chosen; "Choose a font" before.
+/// Markdown typeface › Other font: any font on the computer.
 fn md_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
-    let own = st.md_font.trim();
+    let ws = ws.clone();
+    other_font_row(
+        "md-font",
+        &st.md_font,
+        st.md_custom,
+        st,
+        move |at, window, cx| {
+            let _ = ws.update(cx, |ws, cx| ws.md_font_menu(at, window, cx));
+        },
+    )
+}
+
+/// Books › Other font, the same (GitHub #220).
+fn book_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
+    let ws = ws.clone();
+    let on = matches!(st.book_style.face, kitab_core::BookFace::Other(_));
+    other_font_row("book-font", &st.book_font, on, st, move |at, window, cx| {
+        let _ = ws.update(cx, |ws, cx| ws.book_font_menu(at, window, cx));
+    })
+}
+
+/// A font of the reader's own: shown in that font once chosen; "Choose a
+/// font" before.
+fn other_font_row(
+    id: &'static str,
+    font: &str,
+    on: bool,
+    st: &Style,
+    open: impl Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let own = font.trim();
     let (name, family) = if own.is_empty() {
         (
             crate::i18n::tr("Choose a font").to_string(),
@@ -1830,11 +1870,8 @@ fn md_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
     } else {
         (own.to_string(), SharedString::from(own.to_string()))
     };
-    let ws = ws.clone();
-    let pick = font_button("md-font", name, family, st, move |at, window, cx| {
-        let _ = ws.update(cx, |ws, cx| ws.md_font_menu(at, window, cx));
-    });
-    let on = if st.md_custom && !own.is_empty() {
+    let pick = font_button(id, name, family, st, open);
+    let on = if on && !own.is_empty() {
         crate::i18n::tr("In use")
     } else {
         ""
@@ -2722,6 +2759,7 @@ fn book_rows(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
             ided("book-face", segmented(faces, st)),
             st,
         ))
+        .child(book_font_row(ws, st))
         .child(well_row(
             "Line spacing",
             "",
@@ -2852,8 +2890,79 @@ fn read_aloud_rows(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         .into_any_element()
 }
 
+/// A limit's switch, with the numbers to pick from before it while it's on.
+fn limit_control(
+    id: &'static str,
+    limit: Option<u16>,
+    field: fn(&mut Style) -> &mut Option<u16>,
+    ws: &WeakEntity<Workspace>,
+    st: &Style,
+) -> AnyElement {
+    use crate::settings::{TAB_LIMIT, TAB_LIMITS};
+    let numbers = limit.map(|now| {
+        // The rows' choices are named by their numbers, so each has its own id.
+        div()
+            .id(SharedString::from(format!("{id}-numbers")))
+            .child(segmented(
+                TAB_LIMITS
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            SharedString::from(n.to_string()),
+                            now == n,
+                            change(ws, move |s: &mut Style| *field(s) = Some(n)),
+                        )
+                    })
+                    .collect(),
+                st,
+            ))
+    });
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(12.0))
+        .children(numbers)
+        .child(switch(
+            id,
+            limit.is_some(),
+            st,
+            change(ws, move |s: &mut Style| {
+                let f = field(s);
+                *f = if f.is_some() { None } else { Some(TAB_LIMIT) };
+            }),
+        ))
+        .into_any_element()
+}
+
+/// The switch clicked last, what it was, and when: its knob slides over, and
+/// no other switch moves (they'd all slide as Settings opens).
+static SWITCHED: std::sync::Mutex<Option<(ElementId, bool, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
 fn switch(id: impl Into<gpui::ElementId>, on: bool, st: &Style, on_click: Click) -> AnyElement {
+    let id: ElementId = id.into();
+    let sliding = st.animations
+        && SWITCHED.lock().is_ok_and(|s| {
+            s.as_ref().is_some_and(|(i, was, at)| {
+                *i == id && *was != on && at.elapsed() < crate::motion::BASE * 2
+            })
+        });
+    let knob = div()
+        .relative()
+        .size(px(16.0))
+        .rounded_full()
+        .bg(st.c(|c| c.text))
+        .shadow(st.elev());
+    let slide = |name: &'static str| {
+        (
+            ElementId::NamedInteger(name.into(), u64::from(on)),
+            gpui::Animation::new(crate::motion::FAST).with_easing(gpui::ease_out_quint()),
+        )
+    };
+    let clicked = id.clone();
     crate::kbd::stop_solid(div().id(id), st)
+        .relative()
         .w(px(36.0))
         .h(px(20.0))
         .p(px(2.0))
@@ -2861,20 +2970,38 @@ fn switch(id: impl Into<gpui::ElementId>, on: bool, st: &Style, on_click: Click)
         .when(on, |d| d.justify_end())
         .rounded_full()
         .cursor_pointer()
-        .bg(if on {
+        .bg(if on && !sliding {
             st.c(|c| c.accent)
         } else {
             st.c(|c| c.hover)
         })
         .shadow(st.well())
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(
-            div()
-                .size(px(16.0))
-                .rounded_full()
-                .bg(st.c(|c| c.text))
-                .shadow(st.elev()),
-        )
+        .on_click(move |_, window, cx| {
+            if let Ok(mut s) = SWITCHED.lock() {
+                *s = Some((clicked.clone(), on, std::time::Instant::now()));
+            }
+            on_click(window, cx)
+        })
+        .map(|d| {
+            if !sliding {
+                return d.child(knob);
+            }
+            // The accent fades in or out under the knob on its way across.
+            let (tint_id, tint) = slide("switch-tint");
+            let (knob_id, across) = slide("switch-knob");
+            let from = if on { -16.0 } else { 16.0 };
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .bg(st.c(|c| c.accent))
+                    .with_animation(tint_id, tint, move |el, v| {
+                        el.opacity(if on { v } else { 1.0 - v })
+                    }),
+            )
+            .child(knob.with_animation(knob_id, across, move |el, v| el.left(px(from * (1.0 - v)))))
+        })
         .into_any_element()
 }
 

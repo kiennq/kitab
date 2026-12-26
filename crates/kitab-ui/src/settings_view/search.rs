@@ -61,6 +61,16 @@ const INDEX: &[(Section, &str, &str)] = &[
         "Show how many tabs are open",
         "tab count number badge",
     ),
+    (
+        Section::Appearance,
+        "Limit open tabs",
+        "maximum max number of tabs too many close oldest",
+    ),
+    (
+        Section::Appearance,
+        "Limit remembered tabs",
+        "maximum max number of tabs session restore startup reopen",
+    ),
     (Section::Appearance, "Sidebar", "side panel contents"),
     (
         Section::Appearance,
@@ -190,7 +200,11 @@ const INDEX: &[(Section, &str, &str)] = &[
         "Books",
         "epub typeface font line spacing margins ebook",
     ),
-    (Section::Reading, "Typeface", "font serif sans books"),
+    (
+        Section::Reading,
+        "Typeface",
+        "font serif sans books epub other own custom installed family",
+    ),
     (Section::Reading, "Line spacing", "books leading"),
     (Section::Reading, "Margins", "books width"),
     (

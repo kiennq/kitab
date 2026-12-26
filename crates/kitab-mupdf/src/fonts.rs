@@ -156,7 +156,8 @@ fn candidates(need: Need) -> &'static [(&'static str, i32)] {
         }
         Need::Japanese => &[("ヒラギノ角ゴシック W3.ttc", 0)],
         Need::Korean => &[("AppleSDGothicNeo.ttc", 0)],
-        Need::Latin => &[("Helvetica.ttc", 0), ("Arial.ttf", 0)],
+        // Apple's Helvetica stops short of "ẞ" (see `load_fallback_font`).
+        Need::Latin => &[("Helvetica.ttc", 0), ("Arial.ttf", 0), ("SFNS.ttf", 0)],
         _ => &[("Apple Symbols.ttf", 0), ("Helvetica.ttc", 0)],
     }
 }
@@ -170,16 +171,27 @@ fn font_dirs() -> Vec<PathBuf> {
     ]
 }
 
-/// The file for a need: the first candidate that exists.
+/// The files for a need that exist, the best first.
 #[cfg(any(windows, target_os = "macos"))]
-pub fn file_for(need: Need) -> Option<(PathBuf, i32)> {
+fn files_for(need: Need) -> impl Iterator<Item = (PathBuf, i32)> {
     let dirs = font_dirs();
-    candidates(need).iter().find_map(|(name, index)| {
+    candidates(need).iter().filter_map(move |(name, index)| {
         dirs.iter()
             .map(|d| d.join(name))
             .find(|p| p.is_file())
             .map(|p| (p, *index))
     })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn files_for(need: Need) -> impl Iterator<Item = (PathBuf, i32)> {
+    file_for(need).into_iter()
+}
+
+/// The file for a need: the first candidate that exists.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn file_for(need: Need) -> Option<(PathBuf, i32)> {
+    files_for(need).next()
 }
 
 /// The language fontconfig is asked for.
@@ -237,14 +249,114 @@ fn load(path: &Path, index: i32) -> Option<Font> {
     Font::from_bytes_with_index(&name, index, &bytes).ok()
 }
 
+/// Every font installed, by its names: read once, the first time a book is
+/// set in a font of the reader's own (a worker thread's job, a fraction of a
+/// second; most readers never need it).
+fn installed() -> &'static fontdb::Database {
+    static DB: std::sync::OnceLock<fontdb::Database> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
+/// The family, as its files have it, that the system's font list calls
+/// `name`. The list can leave a weight or width off ("Cooper" for "Cooper
+/// Black", "Gill Sans" for "Gill Sans MT") or put one on ("Segoe UI Variable
+/// Display"), so after the name itself it's the nearest longer one, then the
+/// nearest shorter.
+fn own_family<'a>(families: &[&'a str], name: &str) -> Option<&'a str> {
+    let name = name.to_lowercase();
+    let starts = |long: &str, short: &str| {
+        long.strip_prefix(short)
+            .is_some_and(|rest| rest.starts_with(' '))
+    };
+    let all = || families.iter().copied();
+    all()
+        .find(|f| f.to_lowercase() == name)
+        .or_else(|| {
+            all()
+                .filter(|f| starts(&f.to_lowercase(), &name))
+                .min_by_key(|f| f.len())
+        })
+        .or_else(|| {
+            all()
+                .filter(|f| starts(&name, &f.to_lowercase()))
+                .max_by_key(|f| f.len())
+        })
+}
+
+/// The installed face of the font called `name`, bold or italic as asked,
+/// or the nearest it has (MuPDF then thickens or slants it).
+fn own_face(name: &str, bold: bool, italic: bool) -> Option<fontdb::ID> {
+    let db = installed();
+    let families: Vec<&str> = db
+        .faces()
+        .flat_map(|f| &f.families)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let family = own_family(&families, name)?;
+    db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(family)],
+        weight: if bold {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        },
+        stretch: fontdb::Stretch::Normal,
+        style: if italic {
+            fontdb::Style::Italic
+        } else {
+            fontdb::Style::Normal
+        },
+    })
+}
+
+/// Whether the font called `name` is here to set a book in.
+pub fn has_own(name: &str) -> bool {
+    own_face(name, false, false).is_some()
+}
+
 impl FontLoader for SystemFallback {
+    /// Only the reader's own choice of font for books: any other name (one a
+    /// book or PDF gives without the font) is substituted as MuPDF does.
+    fn load_font(&self, name: &str, hints: FontHints) -> Option<Font> {
+        let name = name.strip_prefix(kitab_core::OWN_FONT)?;
+        let id = own_face(name, hints.bold, hints.italic)?;
+        installed()
+            .with_face_data(id, |bytes, index| {
+                if bytes.len() as u64 > MAX_FONT_BYTES {
+                    return None;
+                }
+                Font::from_bytes_with_index(name, i32::try_from(index).ok()?, bytes).ok()
+            })
+            .flatten()
+    }
+
     fn load_cjk_font(&self, _name: &str, ordering: CjkFontOrdering, _serif: bool) -> Option<Font> {
         let (path, index) = file_for(need_for_ordering(ordering))?;
         load(&path, index)
     }
 
     fn load_fallback_font(&self, script: u32, language: u32, _hints: FontHints) -> Option<Font> {
-        let (path, index) = file_for(need_for(script, language as fz_text_language))?;
+        let need = need_for(script, language as fz_text_language);
+        if need == Need::Latin {
+            // Asked for a letter the book's font lacks, and not told which:
+            // the first font with the rarer ones, as some lack them too.
+            let has = |f: &Font| {
+                "ẞẐ"
+                    .chars()
+                    .all(|c| f.encode_character(c as i32).is_ok_and(|g| g > 0))
+            };
+            let full = files_for(need)
+                .filter_map(|(path, index)| load(&path, index))
+                .find(has);
+            if full.is_some() {
+                return full;
+            }
+        }
+        let (path, index) = file_for(need)?;
         load(&path, index)
     }
 }
@@ -252,6 +364,26 @@ impl FontLoader for SystemFallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_font_is_found_by_its_files_name() {
+        let all = [
+            "Arial",
+            "Arial Black",
+            "Cooper Black",
+            "Gill Sans Nova",
+            "Gill Sans MT",
+            "Segoe UI",
+            "Segoe UI Variable",
+        ];
+        let find = |name: &str| own_family(&all, name);
+        assert_eq!(find("arial"), Some("Arial"));
+        assert_eq!(find("Cooper"), Some("Cooper Black"));
+        assert_eq!(find("Gill Sans"), Some("Gill Sans MT"));
+        assert_eq!(find("Segoe UI Variable Text"), Some("Segoe UI Variable"));
+        assert_eq!(find("Ari"), None);
+        assert_eq!(find("Georgia"), None);
+    }
 
     #[test]
     fn scripts_map_to_needs() {

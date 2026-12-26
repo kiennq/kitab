@@ -87,6 +87,8 @@ pub struct RecentEntry {
     pub missing: bool,
     /// Marked a favourite (a ribbon on its card).
     pub favourite: bool,
+    /// Marked finished.
+    pub finished: bool,
 }
 
 /// Paths are stored as text; non-Unicode paths are rejected rather than mangled.
@@ -220,11 +222,20 @@ impl Store {
             }
         };
         // Swapped names: the other file is there, so the two rows trade paths.
-        if let Some((left, old)) = displaced
-            && Path::new(&old).exists()
-        {
-            tx.prepare_cached("UPDATE documents SET path = ?1, missing = 0 WHERE id = ?2")?
-                .execute(params![old, left.0])?;
+        if let Some((left, old)) = displaced {
+            if Path::new(&old).exists() {
+                tx.prepare_cached("UPDATE documents SET path = ?1, missing = 0 WHERE id = ?2")?
+                    .execute(params![old, left.0])?;
+            } else {
+                // Overwritten: its inode is free, and Linux gives it to the
+                // next new file, which isn't this document. (Windows' ids
+                // aren't used again.)
+                tx.prepare_cached(
+                    "UPDATE documents SET file_key = NULL
+                     WHERE id = ?1 AND file_key LIKE 'u:%'",
+                )?
+                .execute([left.0])?;
+            }
         }
         tx.commit()?;
         Ok(id)
@@ -505,7 +516,8 @@ impl Store {
         let limit = i64::try_from(limit.min(MAX_RECENT)).unwrap_or(0);
         let mut stmt = self.conn.prepare_cached(
             "SELECT d.id, d.path, d.title, d.author, d.format, rs.progress,
-                    d.last_opened_at, d.missing, d.favourite
+                    d.last_opened_at, d.missing, d.favourite,
+                    d.finished_at IS NOT NULL
              FROM documents d INDEXED BY documents_recent
              LEFT JOIN reading_state rs ON rs.document_id = d.id
              WHERE d.last_opened_at IS NOT NULL
@@ -523,11 +535,12 @@ impl Store {
                 r.get::<_, i64>(6)?,
                 r.get::<_, bool>(7)?,
                 r.get::<_, bool>(8)?,
+                r.get::<_, bool>(9)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, path, title, author, format, progress, last_opened_at, missing, favourite) =
+            let (id, path, title, author, format, progress, last_opened_at, missing, fav, done) =
                 row?;
             out.push(RecentEntry {
                 id: DocumentId(id),
@@ -538,7 +551,8 @@ impl Store {
                 progress: progress.map(|p| clamp_progress(p as f32)),
                 last_opened_at,
                 missing,
-                favourite,
+                favourite: fav,
+                finished: done,
             });
         }
         Ok(out)

@@ -34,6 +34,7 @@ pub struct Style {
     /// Text size of books in points.
     pub book_text: f32,
     pub book_style: kitab_core::BookStyle,
+    pub book_font: String,
     /// Drawing and markup tools are on.
     pub markup: bool,
     /// The file info chip shows.
@@ -66,6 +67,9 @@ pub struct Style {
     pub tab_count: bool,
     /// Arrows either side of the overflowing tab strip.
     pub tab_arrows: bool,
+    /// The most tabs open at once, and brought back at the next start.
+    pub tab_limit: Option<u16>,
+    pub tab_memory: Option<u16>,
     pub menu_bar: bool,
     /// The menus behind a button in the title bar (with `menu_bar`).
     pub menu_button: bool,
@@ -250,6 +254,7 @@ impl Style {
             code_theme: s.code_theme,
             book_text: s.book_text,
             book_style: s.book_style,
+            book_font: s.book_font.clone(),
             markup: s.markup,
             file_info: s.file_info,
             dock_hidden: s.dock_hidden,
@@ -268,6 +273,8 @@ impl Style {
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
             tab_arrows: s.tab_arrows,
+            tab_limit: s.tab_limit,
+            tab_memory: s.tab_memory,
             menu_bar: s.menu_bar,
             menu_button: s.menu_button,
             doc_icons: s.doc_icons,
@@ -393,6 +400,7 @@ impl Style {
             code_theme: self.code_theme,
             book_text: self.book_text,
             book_style: self.book_style,
+            book_font: self.book_font.clone(),
             markup: self.markup,
             file_info: self.file_info,
             dock_hidden: self.dock_hidden,
@@ -411,6 +419,8 @@ impl Style {
             scroll_60hz: self.scroll_60hz,
             tab_count: self.tab_count,
             tab_arrows: self.tab_arrows,
+            tab_limit: self.tab_limit,
+            tab_memory: self.tab_memory,
             menu_bar: self.menu_bar,
             menu_button: self.menu_button,
             doc_icons: self.doc_icons,

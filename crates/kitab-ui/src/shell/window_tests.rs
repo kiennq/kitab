@@ -339,6 +339,7 @@ impl Library for Shelves {
             last_opened_ms: 1,
             missing: false,
             favourite: false,
+            finished: false,
         }]
     }
     fn save_session(&self, _: Vec<SessionTab>) {}
@@ -717,6 +718,52 @@ fn homes_shelf_chips_keep_their_gap(cx: &mut TestAppContext) {
     assert_eq!(sort.right(), px(1180.0 - 40.0));
 }
 
+/// A menu too tall for the window scrolls: its rows keep their height, and
+/// the arrow keys bring the row they pick into view.
+#[gpui::test]
+fn a_tall_menu_scrolls_instead_of_squashing(cx: &mut TestAppContext) {
+    let (_, cx) = window(cx, true, |_| {});
+    let row = |i: usize| -> &'static str { format!("menu-row-{i}").leak() };
+    let open = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(page(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(page(), MouseButton::Right, Modifiers::default());
+        settle(cx);
+    };
+    cx.simulate_resize(size(px(1180.0), px(2000.0)));
+    settle(cx);
+    open(cx);
+    let last = (0..80)
+        .rev()
+        .find(|&i| cx.debug_bounds(row(i)).is_some())
+        .expect("rows");
+    let first = (0..last)
+        .find(|&i| cx.debug_bounds(row(i)).is_some())
+        .expect("rows");
+    let span = |cx: &mut VisualTestContext| {
+        let (a, z) = (cx.debug_bounds(row(first)), cx.debug_bounds(row(last)));
+        let (a, z) = (a.expect("first"), z.expect("last"));
+        (z.bottom() - a.top(), a.size.height, z)
+    };
+    let (full, height, _) = span(cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+
+    cx.simulate_resize(size(px(1180.0), px(420.0)));
+    settle(cx);
+    open(cx);
+    let (short, row_height, below) = span(cx);
+    assert_eq!((short, row_height), (full, height), "nothing shrinks");
+    assert!(
+        below.bottom() > px(420.0),
+        "the last row starts out of view"
+    );
+    // Up from no row picks the last one.
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    let (_, _, shown) = span(cx);
+    assert!(shown.bottom() <= px(420.0), "scrolled to: {shown:?}");
+}
+
 /// The last session held a pinned file that has since been renamed.
 struct Renamed;
 
@@ -767,6 +814,9 @@ fn a_renamed_file_keeps_its_pin(cx: &mut TestAppContext) {
         assert_eq!(ws.tabs[0].read(cx).path, renamed);
         assert_eq!(ws.pinned_n, 1);
     });
+    // Keys go to the page that shows, with no click on it first.
+    let shown = reader(&ws, cx).read_with(cx, gpui::Focusable::focus_handle);
+    assert!(cx.update(|window, cx| shown.contains_focused(window, cx)));
 }
 
 /// GitHub #201: Ctrl+G swapped to Settings opens it over a document too.
@@ -1074,4 +1124,627 @@ fn the_status_bar_says_how_much_is_read(cx: &mut TestAppContext) {
     assert_eq!(right.len(), 3, "{right:?}");
     assert_eq!(right[1], format!("{read} % read"));
     assert_eq!(right[2], format!("{zoom} %"));
+}
+
+fn open(ws: &Entity<Workspace>, name: &str, cx: &mut VisualTestContext) {
+    let path = in_crate(name);
+    ws.update_in(cx, |ws, window, cx| ws.open_tab(path, window, cx));
+    settle(cx);
+}
+
+/// The open tabs' names, in the strip's order.
+fn names(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    ws.read_with(cx, |ws, cx| {
+        ws.tabs
+            .iter()
+            .map(|t| t.read(cx).title().to_string())
+            .collect()
+    })
+}
+
+/// Tabs are as wide as each other whatever their names, at any window size,
+/// and scroll only when they'd get too narrow.
+#[gpui::test]
+fn tabs_are_all_as_wide(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx, false, |_| {});
+    let long = "A very long name that would never fit in the width of one tab.pdf";
+    let mut seen = std::collections::HashSet::new();
+    for n in 1..=9 {
+        open(
+            &ws,
+            &if n % 2 == 1 {
+                format!("{n}.pdf")
+            } else {
+                format!("{n} {long}")
+            },
+            cx,
+        );
+        for width in [1180.0, 900.0, 1500.0, 1337.0, 2560.0] {
+            cx.simulate_resize(size(px(width), px(860.0)));
+            settle(cx);
+            let (w, scrolls) = ws.read_with(cx, |ws, _| (ws.tab_w, ws.tabs_overflow()));
+            assert!(
+                (120.0..=220.5).contains(&w) || scrolls,
+                "{n} at {width}: {w}"
+            );
+            assert!(!scrolls || w < 220.0, "{n} at {width}: {w} and it scrolls");
+            for ix in 0..n {
+                let name: &'static str = Box::leak(format!("tab-{ix}").into_boxed_str());
+                let tab = cx.debug_bounds(name).expect(name);
+                let off = (f32::from(tab.size.width) - w).abs();
+                assert!(off < 1.0, "{n} at {width}: {name} is {tab:?}, not {w}");
+            }
+            // The same again: it has settled.
+            settle(cx);
+            let again = ws.read_with(cx, |ws, _| (ws.tab_w, ws.tabs_overflow()));
+            assert_eq!(again, (w, scrolls), "{n} at {width}");
+            seen.insert((w == 220.0, scrolls));
+        }
+    }
+    // Roomy, sharing and scrolling all came up.
+    assert_eq!(seen.len(), 3, "{seen:?}");
+}
+
+/// Draw until nothing in the tabs moves, noting `see` at each frame.
+fn frames<T>(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    see: impl Fn(&mut VisualTestContext) -> T,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for _ in 0..200 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        out.push(see(cx));
+        if ws.read_with(cx, |ws, _| {
+            ws.tab_ghosts.is_empty() && ws.tab_widen.is_none() && ws.fresh_tabs.is_empty()
+        }) {
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    panic!("the tabs never settled");
+}
+
+/// `at` goes one way, between `before` and `end`, with `slack`.
+fn glides(at: &[f32], before: f32, end: f32, slack: f32, what: &str) {
+    let what = format!("{what}: {before}, {at:?}, {end}");
+    let (lo, hi) = (before.min(end) - slack, before.max(end) + slack);
+    assert!(at.iter().all(|x| (lo..=hi).contains(x)), "path, {what}");
+    let dir = if end < before { -1.0 } else { 1.0 };
+    let onward = at.windows(2).all(|w| (w[1] - w[0]) * dir >= -1.5);
+    assert!(onward, "way, {what}");
+}
+
+/// Tabs in the sidebar close, open and get pinned without the rows after
+/// them jumping, and the list always has just the room it takes.
+#[gpui::test]
+fn sidebar_tabs_glide(cx: &mut TestAppContext) {
+    crate::motion::set_on_screen();
+    let (ws, cx) = window(cx, false, |st| st.tabs = TabsAt::Sidebar);
+    for i in 0..5 {
+        open(&ws, &format!("{i}.pdf"), cx);
+    }
+    cx.update(|_, cx| cx.global_mut::<Style>().animations = true);
+    ws.update(cx, |ws, _| ws.fresh_tabs.clear());
+    settle(cx);
+    type Change<'a> = &'a dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+    let changes: [(&str, Change); 6] = [
+        ("pin the first", &|ws, _, cx| ws.pin_tab(2, cx)),
+        ("pin another", &|ws, _, cx| ws.pin_tab(4, cx)),
+        ("close", &|ws, window, cx| ws.force_close_tab(2, window, cx)),
+        ("open", &|ws, window, cx| {
+            ws.open_tab(in_crate("new.pdf"), window, cx)
+        }),
+        ("unpin", &|ws, _, cx| ws.unpin_tab(0, cx)),
+        ("close the last pinned", &|ws, window, cx| {
+            ws.force_close_tab(0, window, cx)
+        }),
+    ];
+    for (what, change) in changes {
+        let see = |cx: &mut VisualTestContext| {
+            let list = cx.debug_bounds("vtabs").expect("the list").size.height;
+            let room = cx.debug_bounds("vtabs-room").expect("its room").size.height;
+            (f32::from(list), f32::from(room))
+        };
+        let before = see(cx);
+        ws.update_in(cx, |ws, window, cx| change(ws, window, cx));
+        let at = frames(&ws, cx, see);
+        settle(cx);
+        let end = see(cx);
+        for (list, room) in &at {
+            assert!((list + VTABS_FOOT - room).abs() < 1.1, "{what}: {at:?}");
+        }
+        let rooms: Vec<f32> = at.iter().map(|a| a.1).collect();
+        // Pinning takes a row out as it puts one in: as tall throughout.
+        glides(&rooms, before.1, end.1, 1.5, what);
+    }
+}
+
+/// Pinning, unpinning and closing pinned tabs: the strip after them glides.
+#[gpui::test]
+fn pinned_tabs_glide(cx: &mut TestAppContext) {
+    crate::motion::set_on_screen();
+    let (ws, cx) = window(cx, false, |_| {});
+    cx.simulate_resize(size(px(1920.0), px(860.0)));
+    for i in 0..5 {
+        open(&ws, &format!("{i}.pdf"), cx);
+    }
+    cx.update(|_, cx| cx.global_mut::<Style>().animations = true);
+    ws.update(cx, |ws, _| ws.fresh_tabs.clear());
+    settle(cx);
+    let left = |cx: &mut VisualTestContext| {
+        ws.read_with(cx, |ws, _| f32::from(ws.tab_scroll.bounds().left()))
+    };
+    type Change<'a> = &'a dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+    let changes: [(&str, Change); 6] = [
+        ("pin the first", &|ws, _, cx| ws.pin_tab(2, cx)),
+        ("pin another", &|ws, _, cx| ws.pin_tab(4, cx)),
+        ("unpin", &|ws, _, cx| ws.unpin_tab(0, cx)),
+        ("pin again", &|ws, _, cx| ws.pin_tab(1, cx)),
+        ("close one", &|ws, window, cx| {
+            ws.force_close_tab(0, window, cx)
+        }),
+        ("close the last", &|ws, window, cx| {
+            ws.force_close_tab(0, window, cx)
+        }),
+    ];
+    for (what, change) in changes {
+        let before = left(cx);
+        ws.update_in(cx, |ws, window, cx| change(ws, window, cx));
+        let at = frames(&ws, cx, left);
+        settle(cx);
+        let end = left(cx);
+        assert!((end - before).abs() > 100.0, "{what}: {before} to {end}");
+        glides(&at, before, end, 1.5, what);
+        // Its last step is a small one.
+        if at.len() > 6 {
+            assert!(
+                (at[at.len() - 2] - end).abs() < 6.0,
+                "{what}: {at:?}, {end}"
+            );
+        }
+    }
+}
+
+/// The bar over picked cards leaves as it came, then is gone.
+#[gpui::test]
+fn the_pick_bar_leaves_then_goes(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx, false, |_| {});
+    cx.update(|_, cx| cx.global_mut::<Style>().animations = true);
+    let shown = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        // (GPUI keeps the bounds of what is no longer drawn.)
+        cx.debug_bounds("home-pick-bar").is_some() && ws.read_with(cx, |ws, _| ws.picks_bar())
+    };
+    let book = in_crate("a.pdf");
+    assert!(!shown(cx));
+    ws.update(cx, |ws, cx| ws.pick_toggle(&book, cx));
+    assert!(shown(cx));
+    ws.update(cx, |ws, cx| ws.pick_none(cx));
+    assert!(shown(cx), "on its way out");
+    // Picked again meanwhile: it stays.
+    ws.update(cx, |ws, cx| ws.pick_toggle(&book, cx));
+    assert!(shown(cx));
+    cx.executor().advance_clock(crate::motion::BASE * 2);
+    cx.run_until_parked();
+    assert!(shown(cx), "still picked");
+    ws.update(cx, |ws, cx| ws.pick_none(cx));
+    assert!(shown(cx));
+    cx.executor().advance_clock(crate::motion::BASE * 2);
+    cx.run_until_parked();
+    assert!(!shown(cx), "gone");
+}
+
+/// A deleted row stays among the others while it closes, then goes.
+#[gpui::test]
+fn a_deleted_row_closes_in_its_place(cx: &mut TestAppContext) {
+    let (ws, _) = window(cx, false, |_| {});
+    let id = ws.entity_id();
+    let mut rows = LeavingRows::<char>::default();
+    let drawn = |rows: &LeavingRows<char>| {
+        for i in 0..4 {
+            rows.heights.borrow_mut().insert(i, 30.0);
+        }
+    };
+    let shown = |rows: &mut LeavingRows<char>, now: &str| -> String {
+        rows.with(id, now.chars().collect())
+            .into_iter()
+            .map(|(c, gone)| {
+                if gone.is_some() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
+    drawn(&rows);
+    rows.leave(id, 1, 'b');
+    assert_eq!(shown(&mut rows, "acd"), "aBcd");
+    // Another before it, and the last, meanwhile.
+    drawn(&rows);
+    rows.leave(id, 0, 'a');
+    assert_eq!(shown(&mut rows, "cd"), "ABcd");
+    drawn(&rows);
+    rows.leave(id, 1, 'd');
+    assert_eq!(shown(&mut rows, "c"), "ABcD");
+    std::thread::sleep(crate::motion::BASE);
+    assert_eq!(shown(&mut rows, "c"), "c");
+}
+
+/// Home and back leaves the tabs where they were, though Home has fewer
+/// buttons in the title bar.
+#[gpui::test]
+fn tabs_keep_their_width_on_home(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx, false, |_| {});
+    for n in 1..=12 {
+        open(&ws, &format!("{n}.pdf"), cx);
+        for width in [900.0, 1180.0, 1500.0, 1920.0] {
+            cx.simulate_resize(size(px(width), px(860.0)));
+            settle(cx);
+            let place = |cx: &mut VisualTestContext| {
+                let all: Vec<_> = (0..n)
+                    .map(|i| cx.debug_bounds(Box::leak(format!("tab-{i}").into_boxed_str())))
+                    .collect();
+                (all, ws.read_with(cx, |ws, _| ws.tab_scroll.bounds()))
+            };
+            let before = place(cx);
+            ws.update_in(cx, |ws, window, cx| ws.show_home(window, cx));
+            settle(cx);
+            assert_eq!(place(cx), before, "{n} at {width}: Home");
+            ws.update_in(cx, |ws, window, cx| ws.activate(n - 1, window, cx));
+            settle(cx);
+            assert_eq!(place(cx), before, "{n} at {width}: back");
+        }
+    }
+}
+
+/// Closed tabs narrow away without a jump: the tab after them never moves
+/// back and is in its final place before they're gone, and the strip never
+/// gets narrower than it ends up.
+#[gpui::test]
+fn closing_tabs_glide(cx: &mut TestAppContext) {
+    // Roomy (the tabs keep their width), sharing (they widen), scrolled to
+    // the end and then fitting, and scrolled throughout. The scroll arrows
+    // leave when the rest fits, which gives the strip their room at once.
+    for (n, start, slack) in [
+        (3, 1920.0, 2.0),
+        (4, 1180.0, 2.0),
+        (7, 1180.0, 60.0),
+        (14, 1180.0, 2.0),
+    ] {
+        // The first in the strip, and ones in the middle; with Kitab's own
+        // window buttons and without.
+        for (ix, framed) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut own = cx.clone();
+            let (ws, cx) = window(&mut own, false, |_| {});
+            ws.update(cx, |ws, _| ws.framed = framed);
+            cx.simulate_resize(size(px(start), px(860.0)));
+            for i in 0..n {
+                open(&ws, &format!("{i}.pdf"), cx);
+            }
+            let left = |name, cx: &mut VisualTestContext| {
+                f32::from(cx.debug_bounds(name).expect(name).left())
+            };
+            let strip = |cx: &mut VisualTestContext| {
+                ws.read_with(cx, |ws, _| f32::from(ws.tab_scroll.bounds().size.width))
+            };
+            let (was, now) = [("tab-2", "tab-0"), ("tab-3", "tab-1")][ix];
+            if ix + 2 >= n {
+                continue;
+            }
+            let before = left(was, cx);
+            cx.update(|_, cx| cx.global_mut::<Style>().animations = true);
+            // Just opened, they would all grow in now.
+            ws.update(cx, |ws, _| ws.fresh_tabs.clear());
+            // Two at once: each has its own way out.
+            ws.update_in(cx, |ws, window, cx| {
+                ws.force_close_tab(ix, window, cx);
+                ws.force_close_tab(ix, window, cx);
+            });
+            assert_eq!(ws.read_with(cx, |ws, _| ws.tab_ghosts.len()), 2);
+            let (mut at, mut widths) = (Vec::new(), Vec::new());
+            for _ in 0..200 {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+                at.push(left(now, cx));
+                widths.push(strip(cx));
+                if ws.read_with(cx, |ws, _| {
+                    ws.tab_ghosts.is_empty() && ws.tab_widen.is_none()
+                }) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert!(
+                ws.read_with(cx, |ws, _| ws.tab_ghosts.is_empty()),
+                "they went"
+            );
+            settle(cx);
+            let (end, room) = (left(now, cx), strip(cx));
+            let what = format!(
+                "{n} tabs, {ix}, {framed}: {before}, {at:?}, {end}; strip {widths:?}, {room}"
+            );
+            // However late the first frame: on the way from there to here.
+            let (lo, hi) = (before.min(end) - slack, before.max(end) + slack);
+            assert!(at.iter().all(|x| (lo..=hi).contains(x)), "path: {what}");
+            // One way only (either: a scrolled strip can come from the left).
+            let dir = (end - at[0]).signum();
+            assert!(
+                at.windows(2).all(|w| (w[1] - w[0]) * dir >= -1.5),
+                "way: {what}"
+            );
+            assert!(widths.iter().all(|w| *w >= room - 2.0), "strip: {what}");
+            // The last frame of another: nothing is left to jump.
+            if n > 4 {
+                let nearly =
+                    std::time::Instant::now() - (crate::motion::BASE - Duration::from_millis(12));
+                ws.update_in(cx, |ws, window, cx| {
+                    ws.force_close_tab(0, window, cx);
+                    ws.tab_ghosts[0].run.started = Some(nearly);
+                    if let Some((_, run)) = &mut ws.tab_widen {
+                        run.started = Some(nearly);
+                    }
+                });
+                cx.run_until_parked();
+                let last = left("tab-0", cx);
+                std::thread::sleep(Duration::from_millis(15));
+                settle(cx);
+                let gone = left("tab-0", cx);
+                assert!((last - gone).abs() < 2.0, "end: {last}, {gone}; {what}");
+            }
+        }
+    }
+}
+
+/// The last tab, in front, is wholly in view: the strip is at its end, with
+/// no sign of more tabs that way.
+#[gpui::test]
+fn the_last_tab_shows_to_its_edge(cx: &mut TestAppContext) {
+    for limit in [None, Some(10)] {
+        let mut own = cx.clone();
+        let (ws, cx) = window(&mut own, false, |st| st.tab_limit = limit);
+        for width in [985.0, 1180.0, 1337.0] {
+            cx.simulate_resize(size(px(width), px(660.0)));
+            settle(cx);
+            for n in 0..14 {
+                open(&ws, &format!("{width} {n}.pdf"), cx);
+                let (off, max) = ws.read_with(cx, |ws, _| {
+                    let s = &ws.tab_scroll;
+                    (-f32::from(s.offset().x), f32::from(s.max_offset().width))
+                });
+                assert!(
+                    max - off <= TAB_ROUNDING,
+                    "{limit:?}, {width}, tab {n}: {off} of {max}"
+                );
+            }
+        }
+    }
+}
+
+/// Settings › Appearance › Tabs › Limit open tabs: the tab used longest ago
+/// goes, not a pinned one, and it can come back.
+#[gpui::test]
+fn a_limit_on_tabs_closes_the_one_used_longest_ago(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx, false, |st| st.tab_limit = Some(5));
+    for n in 1..=5 {
+        open(&ws, &format!("{n}.pdf"), cx);
+    }
+    assert_eq!(names(&ws, cx), ["1", "2", "3", "4", "5"]);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.pin_tab(0, cx);
+        // 2 was used since 3 was.
+        ws.activate(1, window, cx);
+    });
+    open(&ws, "6.pdf", cx);
+    assert_eq!(names(&ws, cx), ["1", "2", "4", "5", "6"]);
+    assert_eq!(reader(&ws, cx).read_with(cx, |r, _| r.title()), "6");
+    ws.read_with(cx, |ws, _| assert!(ws.tools.toast.is_some(), "it says so"));
+    ws.update_in(cx, |ws, window, cx| ws.reopen_closed(window, cx));
+    settle(cx);
+    assert_eq!(names(&ws, cx), ["1", "2", "5", "6", "3"]);
+
+    // One already open is only turned to.
+    open(&ws, "5.pdf", cx);
+    assert_eq!(names(&ws, cx).len(), 5);
+    // No limit: as many as you like.
+    ws.update(cx, |ws, cx| ws.change_style(&|s| s.tab_limit = None, cx));
+    open(&ws, "7.pdf", cx);
+    assert_eq!(names(&ws, cx).len(), 6);
+}
+
+/// Forty tabs from the last session, on a drive that's away (kept).
+struct Forty;
+impl Library for Forty {
+    fn opened(&self, _: &std::path::Path, _: &DocInfo, _: bool) -> Option<ReadingState> {
+        None
+    }
+    fn mark_opened(&self, _: &std::path::Path) {}
+    fn save_state(&self, _: &std::path::Path, _: ReadingState) {}
+    fn recent(&self, _: usize) -> Vec<crate::RecentItem> {
+        Vec::new()
+    }
+    fn save_session(&self, _: Vec<SessionTab>) {}
+    fn end_session(&self) {}
+    fn last_session(&self) -> Vec<SessionTab> {
+        let tab = |i: usize| SessionTab {
+            path: PathBuf::from(format!("/no such drive/books/{i}.pdf")),
+            active: i == 5,
+            pinned: i == 0,
+        };
+        (0..40).map(tab).collect()
+    }
+}
+
+/// A session larger than the limit comes back with the pinned tab and the
+/// one that showed; without a limit, all of it.
+#[gpui::test]
+fn a_restored_session_keeps_to_the_limit(cx: &mut TestAppContext) {
+    for limit in [None, Some(30)] {
+        let mut own = cx.clone();
+        let (ws, cx) = window_over(&mut own, None, Arc::new(Forty), |st| {
+            st.startup = crate::settings::Startup::Restore;
+            st.tab_limit = limit;
+        });
+        cx.executor().advance_clock(Duration::from_millis(400));
+        settle(cx);
+        let open = names(&ws, cx);
+        let want: Vec<String> = match limit {
+            None => (0..40).map(|i| i.to_string()).collect(),
+            Some(_) => [0, 5]
+                .into_iter()
+                .chain(12..40)
+                .map(|i| i.to_string())
+                .collect(),
+        };
+        assert_eq!(open, want, "{limit:?}");
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.pinned_n, 1);
+            assert_eq!(ws.active_reader().unwrap().read(cx).title(), "5");
+        });
+    }
+}
+
+/// Limit remembered tabs: all stay open, and the ones used last are saved
+/// for the next start, with the pinned ones and the one showing.
+#[gpui::test]
+fn a_limit_on_remembered_tabs_keeps_the_last_used(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx, false, |_| {});
+    for n in 1..=8 {
+        open(&ws, &format!("{n}.pdf"), cx);
+    }
+    let saved = |cx: &mut VisualTestContext| -> Vec<(String, bool)> {
+        ws.read_with(cx, |ws, cx| {
+            let name = |t: &SessionTab| t.path.file_stem().unwrap().to_string_lossy().to_string();
+            let tabs = ws.session_tabs(cx);
+            tabs.iter().map(|t| (name(t), t.active)).collect()
+        })
+    };
+    assert_eq!(saved(cx).len(), 8, "every tab without a limit");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.change_style(&|s| s.tab_memory = Some(5), cx);
+        ws.pin_tab(0, cx);
+        ws.activate(2, window, cx);
+    });
+    settle(cx);
+    let want = [
+        ("1", false),
+        ("3", true),
+        ("6", false),
+        ("7", false),
+        ("8", false),
+    ];
+    assert_eq!(saved(cx), want.map(|(n, on)| (n.to_string(), on)));
+    assert_eq!(names(&ws, cx).len(), 8, "none closed");
+}
+
+/// Scrolling a page leaves the tabs alone, wherever they're listed: drawing
+/// each of them again made every frame dearer the more were open. What they
+/// show still follows the documents.
+#[gpui::test]
+fn scrolling_doesnt_draw_the_tabs_again(cx: &mut TestAppContext) {
+    for at in [TabsAt::Top, TabsAt::Sidebar] {
+        let mut own = cx.clone();
+        let (ws, cx) = window(&mut own, true, |st| st.tabs = at);
+        // Enough for the strip along the top to run past its room.
+        for path in (0..12).map(|i| in_crate(&format!("Notes {i}.pdf"))) {
+            ws.update_in(cx, |ws, window, cx| ws.open_tab(path, window, cx));
+            settle(cx);
+        }
+        let draws = |cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, _| ws.title_part.draws + ws.vtabs_part.draws)
+        };
+        let r = reader(&ws, cx);
+        let scroll = |dy: f32, cx: &mut VisualTestContext| {
+            r.update(cx, |r, cx| r.bench_scroll(dy, cx));
+        };
+        scroll(1.0, cx);
+        scroll(1.0, cx);
+        let before = draws(cx);
+        for _ in 0..20 {
+            scroll(1.0, cx);
+        }
+        assert_eq!(draws(cx), before, "{at:?}: a few pixels on the same page");
+        if at == TabsAt::Top {
+            let strip = ws.read_with(cx, |ws, _| ws.tab_scroll.bounds());
+            assert!(strip.right() < px(1180.0), "within the window: {strip:?}");
+        }
+
+        // Another page: the sidebar's list says which.
+        r.update(cx, |r, cx| r.jump(3, cx));
+        settle(cx);
+        if at == TabsAt::Sidebar {
+            assert!(draws(cx) > before, "its page number");
+            let (list, room) = (cx.debug_bounds("vtabs"), cx.debug_bounds("vtabs-room"));
+            let (list, room) = (list.expect("the list"), room.expect("its room"));
+            assert_eq!(list.size.height + px(VTABS_FOOT), room.size.height);
+        }
+        // Another tab in front, another theme's look, a tab gone.
+        type Change<'a> = &'a dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+        let changes: [Change; 3] = [
+            &|ws, window, cx| ws.activate(0, window, cx),
+            &|ws, _, cx| ws.change_style(&|s: &mut Style| s.tab_count = !s.tab_count, cx),
+            &|ws, window, cx| ws.close_tab(1, window, cx),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let before = draws(cx);
+            ws.update_in(cx, |ws, window, cx| change(ws, window, cx));
+            cx.run_until_parked();
+            assert!(draws(cx) > before, "{at:?}: change {i}");
+        }
+    }
+}
+
+/// What one frame of scrolling costs as tabs pile up. Not a check, a
+/// measurement (docs/perf):
+/// `cargo test --release -p kitab-ui frame_cost -- --ignored --nocapture`
+#[gpui::test]
+#[ignore = "a measurement"]
+fn frame_cost_by_open_tabs(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kitab-frame-cost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let prose = "Some *plain* words, a [link](https://example.com) and `code`, for a few lines of text that wrap in the page.\n\n- one\n- two\n\n## A heading\n\n".repeat(200);
+    let file = |i: usize| {
+        let ext = if i.is_multiple_of(2) { "md" } else { "pdf" };
+        let path = dir.join(format!("Quarterly planning notes {i}.{ext}"));
+        std::fs::write(&path, &prose).expect("written");
+        path
+    };
+    for at in [TabsAt::Top, TabsAt::Sidebar] {
+        for tabs in [1usize, 2, 10, 20, 40] {
+            let mut own = cx.clone();
+            let (ws, cx) = window(&mut own, false, |st| st.tabs = at);
+            // The Markdown file last, so it is the one shown.
+            for i in (0..tabs).rev() {
+                let path = file(i);
+                ws.update_in(cx, |ws, window, cx| ws.open_tab(path, window, cx));
+                settle(cx);
+            }
+            let r = reader(&ws, cx);
+            let mut costs = Vec::new();
+            for afresh in [true, false] {
+                ws.update(cx, |ws, cx| {
+                    ws.title_part.afresh = afresh;
+                    ws.vtabs_part.afresh = afresh;
+                    cx.notify();
+                });
+                let mut took: Vec<f64> = (0..600)
+                    .map(|i| {
+                        let t = std::time::Instant::now();
+                        let dy = if i % 100 < 50 { 7.0 } else { -7.0 };
+                        r.update(cx, |r, cx| r.bench_scroll(dy, cx));
+                        t.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                took.sort_by(f64::total_cmp);
+                costs.push((took[300], took[570]));
+            }
+            eprintln!(
+                "{at:?} {tabs:>2} tabs: drawn each frame {:.2} ms (95 % {:.2}), reused {:.2} ms (95 % {:.2})",
+                costs[0].0, costs[0].1, costs[1].0, costs[1].1,
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,11 +15,11 @@ use crate::settings_view::{self, HexState, Section, SystemInfo};
 use crate::style::Style;
 use crate::tooltip::Tip;
 use gpui::{
-    AnimationExt, AnyElement, App, AppContext, ClipboardItem, Context, ElementId, Entity,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowControlArea, anchored, deferred, div, point, prelude::FluentBuilder, px, svg,
+    AnyElement, App, AppContext, ClipboardItem, Context, ElementId, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea, anchored,
+    deferred, div, point, prelude::FluentBuilder, px, svg,
 };
 use kitab_core::{OutlineItem, ZoomMode};
 use kitab_md::code::Lang;
@@ -87,9 +87,134 @@ const CLOSED_MAX: usize = 20;
 
 /// Line height of a Marks panel row's text, in pixels.
 const MARK_TEXT_LINE: f32 = 17.0;
-/// How long after it opens a tab may still slide in: its slide takes
-/// [`motion::BASE`] from its first frame, with room for a slow first frame.
-const TAB_FRESH: std::time::Duration = std::time::Duration::from_millis(600);
+/// A closed tab on its way out of the strip or the sidebar's list, or the
+/// place a tab left as it was pinned or unpinned.
+struct TabGhost {
+    /// The index of the tab now in its place.
+    at: usize,
+    /// It was among the pinned tabs.
+    pinned: bool,
+    width: f32,
+    title: String,
+    icon: &'static str,
+    /// It was the tab in front, so it keeps that look while it goes.
+    on: bool,
+    run: motion::Run,
+}
+
+/// A row just deleted from a sidebar pane, closing where it was.
+struct RowGhost<T> {
+    reader: gpui::EntityId,
+    /// The index of the row now in its place.
+    at: usize,
+    height: f32,
+    row: T,
+    run: motion::Run,
+}
+
+/// The rows of a pane that deleting them closes.
+struct LeavingRows<T> {
+    ghosts: Vec<RowGhost<T>>,
+    /// Each row's height as last drawn, by its index.
+    heights: std::rc::Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+}
+
+impl<T> Default for LeavingRows<T> {
+    fn default() -> Self {
+        Self {
+            ghosts: Vec::new(),
+            heights: Default::default(),
+        }
+    }
+}
+
+impl<T: Clone> LeavingRows<T> {
+    /// Row `at` of `reader`'s pane is being deleted.
+    fn leave(&mut self, reader: gpui::EntityId, at: usize, row: T) {
+        let Some(height) = self.heights.borrow().get(&at).copied() else {
+            return;
+        };
+        self.ghosts.retain(|g| g.reader == reader);
+        // After those that went from before it, ahead of those after it.
+        let place = self.ghosts.partition_point(|g| g.at <= at);
+        for g in &mut self.ghosts {
+            if g.at > at {
+                g.at -= 1;
+            }
+        }
+        self.ghosts.insert(
+            place,
+            RowGhost {
+                reader,
+                at,
+                height,
+                row,
+                run: motion::Run::new(),
+            },
+        );
+    }
+
+    /// One frame: `rows` with those on their way out among them, each with
+    /// the height it has now.
+    fn with(&mut self, reader: gpui::EntityId, rows: Vec<T>) -> Vec<(T, Option<(f32, f32)>)> {
+        self.ghosts.retain_mut(|g| g.run.step());
+        self.heights.borrow_mut().clear();
+        let mut ghosts = self
+            .ghosts
+            .iter()
+            .filter(|g| g.reader == reader)
+            .map(|g| {
+                let left = g.run.left();
+                (g.at, (g.row.clone(), Some((g.height * left, left))))
+            })
+            .peekable();
+        let mut out = Vec::with_capacity(rows.len());
+        for (ix, row) in rows.into_iter().enumerate() {
+            while let Some((_, g)) = ghosts.next_if(|g| g.0 <= ix) {
+                out.push(g);
+            }
+            out.push((row, None));
+        }
+        out.extend(ghosts.map(|(_, g)| g));
+        out
+    }
+
+    /// `el` as row `at`, which notes its height, or closing (`leaving`).
+    fn row(
+        &self,
+        el: gpui::Stateful<gpui::Div>,
+        at: usize,
+        leaving: Option<(f32, f32)>,
+    ) -> AnyElement {
+        let Some((height, left)) = leaving else {
+            let heights = self.heights.clone();
+            return el
+                .relative()
+                .child(
+                    gpui::canvas(
+                        move |b, _, _| {
+                            heights.borrow_mut().insert(at, f32::from(b.size.height));
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .into_any_element();
+        };
+        div()
+            .relative()
+            .flex_none()
+            .h(px(height))
+            .opacity(left)
+            .overflow_hidden()
+            .child(el)
+            // Deleted already: nothing in it can be clicked.
+            .child(div().absolute().inset_0().occlude())
+            .child(motion::next_frame())
+            .into_any_element()
+    }
+}
 
 pub struct Workspace {
     /// The next book offered at the end of one (`next_book.rs`).
@@ -131,10 +256,14 @@ pub struct Workspace {
     overlay_focus: FocusHandle,
     /// After a click ends keyboard navigation: check where focus went.
     focus_check: bool,
-    /// A tab just closed, narrowing to nothing where it was (index, width,
-    /// title, icon, serial).
-    tab_ghost: Option<(usize, f32, String, &'static str, u64)>,
-    tab_ghost_serial: u64,
+    /// Tabs just closed, narrowing to nothing where they were, in the
+    /// strip's order.
+    tab_ghosts: Vec<TabGhost>,
+    /// After a close the other tabs widen from this width to `tab_w`,
+    /// starting on the first frame that draws it.
+    tab_widen: Option<(f32, motion::Run)>,
+    /// The width the tabs were last drawn at: `tab_w`, or on the way there.
+    tab_drawn: f32,
     /// Settings › Advanced asked for the guide; opened on the next frame
     /// (opening a tab needs the window).
     welcome_pending: bool,
@@ -142,6 +271,8 @@ pub struct Workspace {
     home: home_ui::HomeView,
     /// The cards picked on Home (GitHub #84).
     home_pick: home_pick::Picked,
+    /// Its bar over the cards, coming and going.
+    pick_bar_motion: home_pick::BarMotion,
     /// Focus mode with the sidebar called back (Ctrl+B or the corner
     /// button); focus mode itself stays on.
     focus_sidebar: bool,
@@ -168,7 +299,15 @@ pub struct Workspace {
     /// the page (smooth scrolling draws at the display's rate, 160 frames a
     /// second on some screens) reuses it instead of building every row
     /// again: that was nearly half of each frame.
-    toc_view: Option<Entity<TocView>>,
+    toc_view: Option<Entity<PartView>>,
+    /// The title bar and the sidebar's list of tabs, for the same reason:
+    /// each open tab made every frame of a scroll dearer, though nothing in
+    /// them changes as a page moves.
+    title_part: Part,
+    vtabs_part: Part,
+    /// Bumped whenever the workspace itself says it changed.
+    changes: u64,
+    _change_watch: Subscription,
     /// The contents list's scroll, and the sidebar pane's (Marks, Bookmarks,
     /// Signatures): the wheel moves them further than the page (see
     /// [`Workspace::wheel_sidebar`]).
@@ -195,6 +334,9 @@ pub struct Workspace {
     /// Kitab draws its own window buttons (`own_window_buttons`), as of
     /// the latest frame.
     own_buttons: bool,
+    /// The window has its own frame, as on macOS and most Linux desktops.
+    #[cfg(test)]
+    framed: bool,
     /// Too many panics: the window shows only "restart", and closing it
     /// keeps the unsaved work for the next start.
     crashed: bool,
@@ -208,7 +350,10 @@ pub struct Workspace {
     /// in. Restored tabs and tabs already showing don't (GPUI forgets an
     /// element's animation when its place in the window changes, which
     /// would replay it).
-    fresh_tabs: Vec<(gpui::EntityId, std::time::Instant)>,
+    fresh_tabs: Vec<(gpui::EntityId, motion::Run)>,
+    /// Rows just deleted from the Marks and Bookmarks panes.
+    marks_leaving: LeavingRows<crate::reader::MarkRow>,
+    bookmarks_leaving: LeavingRows<crate::reader::BookmarkRow>,
     hex: HexState,
     tools: ToolsState,
     /// The tab strip scrolls sideways once tabs reach their minimum width.
@@ -224,6 +369,11 @@ pub struct Workspace {
     /// How many tabs there were last frame: the strip's measured width is
     /// for that many.
     tab_n: usize,
+    /// They were crowded then: the strip already took all its room.
+    tab_crowded: bool,
+    /// The tabs changed width while some were closing: line the strip up on
+    /// a tab's edge once they're gone.
+    tab_realign: bool,
     /// Tabs pinned to the front of the strip: always the first this many
     /// (`MAX_PINNED` at most), drawn before the strip's scrolling part.
     pinned_n: usize,
@@ -280,6 +430,9 @@ pub struct Workspace {
     quiet_opens: Vec<PathBuf>,
     /// The tab that showed when Home was last turned to.
     last_read: Option<gpui::EntityId>,
+    /// The tabs opened or turned to, the last one last: a limit on tabs
+    /// (Settings › Appearance › Tabs) lets go of the others first.
+    used_tabs: Vec<gpui::EntityId>,
     /// Contents entries the reader folded or unfolded, per document.
     toc_toggled: HashMap<PathBuf, HashSet<Vec<u16>>>,
     /// A setting picked from search: scrolled to and glowing.
@@ -405,9 +558,11 @@ impl Workspace {
             focus_check: false,
             focus_sidebar: false,
             home: home_ui::HomeView::new(),
+            pick_bar_motion: Default::default(),
             home_pick: Default::default(),
-            tab_ghost: None,
-            tab_ghost_serial: 0,
+            tab_ghosts: Vec::new(),
+            tab_widen: None,
+            tab_drawn: 0.0,
             welcome_pending: false,
             themes: Vec::new(),
             theme_problems: Vec::new(),
@@ -417,6 +572,10 @@ impl Workspace {
             side_peek: side_peek::SidePeek::default(),
             toc_stagger_from: (0, 0),
             toc_view: None,
+            title_part: Part::default(),
+            vtabs_part: Part::default(),
+            changes: 0,
+            _change_watch: cx.observe_self(|ws, _| ws.changes += 1),
             toc_scroll: gpui::UniformListScrollHandle::new(),
             side_scroll: gpui::ScrollHandle::new(),
             toc_key: None,
@@ -427,6 +586,8 @@ impl Workspace {
             side_search: side_search::SideSearch::new(cx),
             panics_in_row: 0,
             own_buttons: own_window_buttons(window),
+            #[cfg(test)]
+            framed: false,
             crashed: false,
             style_serial: 0,
             _style_watch: cx.observe_global::<Style>(|ws, _| ws.style_serial += 1),
@@ -434,6 +595,8 @@ impl Workspace {
             home_serial: 0,
             booted: false,
             fresh_tabs: Vec::new(),
+            marks_leaving: LeavingRows::default(),
+            bookmarks_leaving: LeavingRows::default(),
             hex: HexState {
                 edit: None,
                 target: settings_view::HexTarget::Accent,
@@ -446,6 +609,8 @@ impl Workspace {
             left_tab: None,
             tab_w: 0.0,
             tab_n: 0,
+            tab_crowded: false,
+            tab_realign: false,
             pinned_n: 0,
             tab_snap: None,
             tab_glide: None,
@@ -467,6 +632,7 @@ impl Workspace {
             restore_staging: false,
             quiet_opens: Vec::new(),
             last_read: None,
+            used_tabs: Vec::new(),
             toc_toggled: HashMap::new(),
             settings_found: None,
             modal_exit: None,
@@ -867,6 +1033,7 @@ impl Workspace {
                     }
                     ws.restore_staging = false;
                     ws.quiet_opens.clear();
+                    ws.keep_to_tab_limit(window, cx);
                     ws.save_session(cx);
                 })
             });
@@ -963,15 +1130,93 @@ impl Workspace {
             self.last_read
                 .and_then(|id| self.tabs.iter().position(|t| t.entity_id() == id)),
         );
+        let st = Style::get(cx);
+        let limit = [st.tab_limit, st.tab_memory].into_iter().flatten().min();
+        let over = self.tabs_over(limit, |i| active == Some(i));
         self.tabs
             .iter()
             .enumerate()
+            .filter(|(i, _)| !over.contains(i))
             .map(|(i, t)| SessionTab {
                 path: t.read(cx).path.clone(),
                 active: active == Some(i),
                 pinned: i < self.pinned_n,
             })
             .collect()
+    }
+
+    /// The tabs past `limit`, the one used longest ago first: never a pinned
+    /// one or one to `keep`, so there can be fewer than are past it.
+    fn tabs_over(&self, limit: Option<u16>, keep: impl Fn(usize) -> bool) -> Vec<usize> {
+        let Some(limit) = limit else {
+            return Vec::new();
+        };
+        let past = self.tabs.len().saturating_sub(usize::from(limit));
+        if past == 0 {
+            return Vec::new();
+        }
+        let mut can: Vec<usize> = (self.pinned_n..self.tabs.len())
+            .filter(|&i| !keep(i))
+            .collect();
+        // Not used since Kitab started: before all that were (`None` sorts
+        // first), from the left.
+        can.sort_by_key(|&i| {
+            let id = self.tabs[i].entity_id();
+            self.used_tabs.iter().position(|u| *u == id)
+        });
+        can.truncate(past);
+        can
+    }
+
+    fn used_tab(&mut self, id: gpui::EntityId) {
+        self.used_tabs.retain(|u| *u != id);
+        self.used_tabs.push(id);
+    }
+
+    /// Settings › Appearance › Tabs › Limit open tabs: close the ones used
+    /// longest ago. What's showing, being read aloud or not saved stays.
+    fn keep_to_tab_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(limit) = Style::get(cx).tab_limit else {
+            return;
+        };
+        let over: Vec<Entity<Reader>> = self
+            .tabs_over(Some(limit), |i| {
+                let t = &self.tabs[i];
+                let r = t.read(cx);
+                self.active == Some(i)
+                    || self.tools.split.as_ref() == Some(t)
+                    || self.used_tabs.last() == Some(&t.entity_id())
+                    || r.has_unsaved_edits()
+                    || r.markup_saving()
+                    || r.reading_aloud().is_some()
+            })
+            .into_iter()
+            .map(|i| self.tabs[i].clone())
+            .collect();
+        let Some(first) = over.first() else {
+            return;
+        };
+        let max = limit.to_string();
+        let text = if over.len() == 1 {
+            // The name last: a long one is cut, not the way back.
+            let name = first.read(cx).title();
+            crate::i18n::trf(
+                "Closed a tab to keep to {max}. Ctrl+Shift+T brings back {name}.",
+                &[("name", &name), ("max", &max)],
+            )
+        } else {
+            crate::i18n::trf(
+                "Closed {n} tabs to keep to {max}. Ctrl+Shift+T brings them back.",
+                &[("n", &over.len().to_string()), ("max", &max)],
+            )
+        };
+        for t in &over {
+            if let Some(ix) = self.tabs.iter().position(|o| o == t) {
+                self.force_close_tab(ix, window, cx);
+            }
+        }
+        let text = crate::shortcuts::for_os(&text).into_owned();
+        self.toast(text, false, None, cx);
     }
 
     /// The window is closing: every tab's place (zoom, rotation, scroll)
@@ -1012,6 +1257,7 @@ impl Workspace {
             return;
         }
         let counts = !self.quiet_opens.contains(&path);
+        let focused = window.focused(cx);
         let reader = open_reader(
             path,
             self.engine.clone(),
@@ -1135,15 +1381,22 @@ impl Workspace {
         // Tabs coming back from the last session appear in place: they were
         // already open, and a slide for each, 40 ms apart, read as the strip
         // loading slowly while the page was already up.
-        self.fresh_tabs.retain(|(_, at)| at.elapsed() < TAB_FRESH);
         if !self.restore_staging {
             self.fresh_tabs
-                .push((reader.entity_id(), std::time::Instant::now()));
+                .push((reader.entity_id(), motion::Run::new()));
         }
+        let id = reader.entity_id();
         self.tabs.insert(ix, reader);
+        if !self.restore_staging {
+            self.used_tab(id);
+        }
         if show {
             self.activate(ix, window, cx);
         } else {
+            // A new reader takes the keys: they stay where they were.
+            if let Some(focused) = &focused {
+                window.focus(focused);
+            }
             // The tab showing keeps showing; its index moves if this one
             // went in before it. The new one waits out of sight.
             if let Some(a) = self.active
@@ -1159,6 +1412,9 @@ impl Workspace {
             self.save_session(cx);
             cx.notify();
         }
+        if !self.restore_staging {
+            self.keep_to_tab_limit(window, cx);
+        }
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1168,6 +1424,7 @@ impl Workspace {
                 self.tools.split = self.active_reader().cloned();
             }
             self.active = Some(ix);
+            self.used_tab(t.entity_id());
             // Turned to by the user, not shown by the restore.
             if !self.restore_staging {
                 t.update(cx, |r, _| r.count_open());
@@ -1301,33 +1558,88 @@ impl Workspace {
         self.force_close_tab(ix, window, cx);
     }
 
+    /// Tab `ix` is leaving its place, which closes with a picture of it. `at`:
+    /// the index the tab after it will have. `place`: among the ghosts, after
+    /// those that went from before it and ahead of those after it.
+    fn leave_ghost(&mut self, ix: usize, at: usize, place: usize, cx: &App) {
+        let st = Style::get(cx);
+        let top = st.tabs == TabsAt::Top;
+        if !st.animations || (top && self.tab_drawn <= 0.0) {
+            return;
+        }
+        let pinned = ix < self.pinned_n;
+        let r = self.tabs[ix].read(cx);
+        let full = if pinned { PIN_TAB_W } else { self.tab_drawn };
+        let ghost = TabGhost {
+            at,
+            pinned,
+            width: full * self.tab_growth(self.tabs[ix].entity_id()),
+            title: r.title().to_string(),
+            icon: if pinned { "pin" } else { tab_icon_for(&r.path) },
+            on: self.active == Some(ix),
+            run: motion::Run::new(),
+        };
+        self.tab_ghosts.insert(place, ghost);
+        if top {
+            self.tab_widen = Some((self.tab_drawn, motion::Run::new()));
+            // Held for the tabs there were: it would keep a strip that now
+            // fits scrolled, then let go with a jump.
+            self.tab_snap = None;
+        }
+    }
+
+    /// How far tab `id` has opened, 0 to 1: a new one, or one just pinned or
+    /// unpinned, grows into its place.
+    fn tab_growth(&self, id: gpui::EntityId) -> f32 {
+        self.fresh_tabs
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map_or(1.0, |(_, run)| run.opened())
+    }
+
+    /// One frame of tabs opening and closing: drops those that are done.
+    /// True while any still move.
+    fn tabs_step(&mut self, st: &Style) -> bool {
+        // Drawn before the window shows, they're in place when it does.
+        if !st.animations || !self.booted || !motion::on_screen() {
+            self.fresh_tabs.clear();
+        }
+        self.fresh_tabs.retain_mut(|(_, run)| run.step());
+        self.tab_ghosts.retain_mut(|g| g.run.step());
+        !self.fresh_tabs.is_empty() || !self.tab_ghosts.is_empty()
+    }
+
+    /// How much of the pinned tabs' side (or the others') there is, 0 to 1:
+    /// the line between the two comes and goes with it.
+    fn tabs_side(&self, pinned: bool) -> f32 {
+        let pins = self.pinned_n.min(self.tabs.len());
+        let tabs = if pinned {
+            &self.tabs[..pins]
+        } else {
+            &self.tabs[pins..]
+        };
+        let there = tabs.iter().map(|t| self.tab_growth(t.entity_id()));
+        let going = self
+            .tab_ghosts
+            .iter()
+            .filter(|g| g.pinned == pinned)
+            .map(|g| g.run.left());
+        there.chain(going).fold(0.0, f32::max)
+    }
+
     fn force_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
-        // Its place in the strip narrows away instead of the others jumping.
+        // Its place closes instead of the others jumping.
         let pinned = ix < self.pinned_n;
-        if Style::get(cx).animations
-            && !pinned
-            && let Some(b) = self.tab_scroll.bounds_for_item(ix - self.pinned_n)
-        {
-            let r = self.tabs[ix].read(cx);
-            self.tab_ghost_serial += 1;
-            let serial = self.tab_ghost_serial;
-            self.tab_ghost = Some((
-                ix,
-                f32::from(b.size.width),
-                r.title().to_string(),
-                tab_icon_for(&r.path),
-                serial,
-            ));
-            self.after(motion::EXIT_BASE, cx, move |ws, cx| {
-                if ws.tab_ghost.as_ref().is_some_and(|g| g.4 == serial) {
-                    ws.tab_ghost = None;
-                    cx.notify();
-                }
-            });
+        let place = self.tab_ghosts.partition_point(|g| g.at <= ix);
+        for g in &mut self.tab_ghosts {
+            if g.at > ix {
+                g.at -= 1;
+            }
         }
+        self.leave_ghost(ix, ix, place, cx);
         let closing = self.tabs.remove(ix);
         if pinned {
             self.pinned_n -= 1;
@@ -1700,7 +2012,29 @@ impl Workspace {
     /// overflow it brought in the arrows, the crowded layout then fitted,
     /// the arrows went, and the strip flipped between the two every frame.
     fn tabs_overflow(&self) -> bool {
-        self.tab_scroll.max_offset().width > px(2.0)
+        self.tab_scroll.max_offset().width > px(TAB_ROUNDING)
+    }
+
+    /// One frame of tabs opening and closing in the strip: the width to draw
+    /// the others at on their way to `tab_w`. It moves on the closing tabs'
+    /// curve, so a full strip stays full throughout.
+    fn tab_strip_step(&mut self, tab_w: f32, st: &Style, window: &Window) -> f32 {
+        let moving = self.tabs_step(st);
+        let mut drawn = tab_w;
+        if let Some((from, run)) = &mut self.tab_widen {
+            let going = run.step();
+            // Only ever wider: a window made narrower meanwhile wins.
+            if going {
+                drawn = (*from + (tab_w - *from) * run.gone()).min(tab_w);
+            } else {
+                self.tab_widen = None;
+            }
+        }
+        if moving || self.tab_widen.is_some() {
+            window.request_animation_frame();
+        }
+        self.tab_drawn = drawn;
+        drawn
     }
 
     /// One frame of the strip's glide: the same easing and frame pacing as
@@ -1729,6 +2063,13 @@ impl Workspace {
         }
     }
 }
+
+/// The most the sidebar's list of tabs takes before it scrolls, and the room
+/// under it.
+const VTABS_MAX: f32 = 300.0;
+const VTABS_FOOT: f32 = 4.0;
+/// Between its rows.
+const VTABS_GAP: f32 = 2.0;
 
 /// The title bar's empty stretch that is always kept to drag the window by,
 /// however many tabs are open.
@@ -1803,6 +2144,72 @@ fn drag_area(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
 }
 
 impl Workspace {
+    /// What the tabs show, wherever they're listed. Anything the workspace
+    /// changes itself is in `changes`; a document's own name and unsaved dot
+    /// change without it.
+    fn tabs_key(&self, places: bool, cx: &App) -> std::collections::hash_map::DefaultHasher {
+        use std::hash::Hash;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.changes, self.style_serial, crate::kbd::on()).hash(&mut h);
+        (self.active, self.pinned_n, self.tabs.len()).hash(&mut h);
+        self.tools
+            .split
+            .as_ref()
+            .map(|t| t.entity_id())
+            .hash(&mut h);
+        for tab in &self.tabs {
+            let r = tab.read(cx);
+            (tab.entity_id(), &r.path, r.is_code(), r.has_unsaved_edits()).hash(&mut h);
+            if places && r.status == crate::reader::Status::Open {
+                (r.current_page(), r.page_count()).hash(&mut h);
+            }
+        }
+        h
+    }
+
+    /// The title bar, reused from the last frame while what it shows is the
+    /// same.
+    fn title_bar_part(
+        &mut self,
+        st: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use std::hash::{Hash, Hasher};
+        let mut h = self.tabs_key(false, cx);
+        for t in &self.tabs {
+            t.read(cx).doc_title().hash(&mut h);
+        }
+        self.hash_title_buttons(st, &mut h, cx);
+        self.own_buttons.hash(&mut h);
+        // The strip is laid out from what it measured the last time.
+        let strip = [
+            f32::from(window.viewport_size().width),
+            f32::from(self.tab_scroll.bounds().size.width),
+            f32::from(self.tab_scroll.max_offset().width),
+            f32::from(self.tab_scroll.offset().x),
+        ];
+        strip.map(f32::to_bits).hash(&mut h);
+        let part = self.title_part.show(
+            h.finish(),
+            |ws, window, cx| {
+                #[cfg(test)]
+                {
+                    ws.title_part.draws += 1;
+                }
+                let st = Style::get(cx).clone();
+                filling(ws.title_bar(&st, window, cx))
+            },
+            cx,
+        );
+        div()
+            .flex_none()
+            .w_full()
+            .h(st.px(|m| m.title_bar))
+            .child(part)
+            .into_any_element()
+    }
+
     fn title_bar(&mut self, st: &Style, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let home_on = self.active.is_none();
         // Settings › Menu bar › Button: the menus behind a button first.
@@ -1881,9 +2288,14 @@ impl Workspace {
         self.title_squeezed = squeezed;
         cx.set_global(TitleSqueezed(squeezed));
         // The strip's arrows (Settings › Tabs) sit beside it, not over it,
-        // once it overflows: last frame's overflow decides, and with them
-        // shown the strip stays overflowing, so they don't flicker.
-        let arrows = st.tab_arrows && self.tabs_overflow();
+        // once it overflows. Tabs that fit at their equal share never need
+        // them, whatever the last frame measured.
+        let free = win_w - base - self.title_actions_width(st, squeezed, cx) - pinned_w;
+        // A few pixels less than the estimate, so an even share isn't a
+        // touch too wide.
+        let each = (free - TAB_ROOM_SPARE + 4.0) / n - 4.0;
+        let crowded = each < TAB_W_MIN;
+        let arrows = st.tab_arrows && crowded && self.tabs_overflow();
         let arrows_w = if arrows {
             2.0 * (TAB_ARROW_W + 4.0)
         } else {
@@ -1891,7 +2303,6 @@ impl Workspace {
         };
         let fixed = base + arrows_w + self.title_actions_width(st, squeezed, cx);
         let room = (win_w - fixed - pinned_w).max(0.0);
-        let crowded = n * 224.0 > room;
         // Crowded: a whole number of tabs fills the strip as the layout made
         // it last frame, so the strip never ends on half a tab (whose empty
         // end looked like a gap after Home). Scrolling to the active tab then
@@ -1902,15 +2313,18 @@ impl Workspace {
         // three frames of tabs changing width to settle. Crowded, the strip
         // takes the room, so start from that; the next frame refines it by
         // a pixel or two.
-        let stale = self.tabs.len() != self.tab_n;
+        // Crowded already, it had all the room, and the measure still holds.
+        let stale = self.tabs.len() != self.tab_n && !self.tab_crowded;
+        self.tab_crowded = crowded;
         self.tab_n = self.tabs.len();
         let strip_w = if stale && crowded { room } else { measured };
         let tab_w = if crowded && strip_w > 0.0 {
-            let k = ((strip_w + 4.0) / 124.0).floor().max(1.0);
-            ((strip_w + 4.0) / k - 4.0).max(120.0)
+            let k = ((strip_w + 4.0) / (TAB_W_MIN + 4.0)).floor().clamp(1.0, n);
+            ((strip_w + 4.0) / k - 4.0).max(TAB_W_MIN)
         } else {
-            ((room - 4.0 * n) / n).clamp(120.0, 220.0)
+            each.clamp(TAB_W_MIN, TAB_W)
         };
+        let narrow = tab_w < TAB_W;
         // The strip's arrows or the wheel: on towards where they're taking it.
         self.tab_glide_step(window);
         let resized = (tab_w - self.tab_w).abs() > 0.5;
@@ -1924,7 +2338,13 @@ impl Workspace {
         // Lined up at once, with this frame's width (the snap needs no
         // layout), and again on the next frame if the width was still
         // settling.
-        if self.reveal_tab && crowded && strip_w > 0.0 {
+        let closing = self.tab_ghosts.iter().any(|g| !g.pinned);
+        if self.reveal_tab && crowded && closing {
+            // The sums below are for tabs in their places: done now, they'd
+            // shift the strip by the closing ones' width.
+            self.tab_realign |= resized;
+            cx.notify();
+        } else if self.reveal_tab && crowded && strip_w > 0.0 {
             // Snap so the strip starts on a tab's edge with the active tab in
             // view (GPUI's scroll_to_item does nothing for a tab already in
             // view, which left half a tab showing after a resize). Only here,
@@ -1942,7 +2362,7 @@ impl Workspace {
                 // is (it used to snap to a tab's edge, shifting every tab by
                 // up to half a tab). A resize, or a tab out of view, lines
                 // the strip up on a tab's edge with the tab in view.
-                let x = if in_view && !resized {
+                let x = if in_view && !resized && !self.tab_realign {
                     None
                 } else {
                     let mut first = (off / step).round().max(0.0) as usize;
@@ -1953,7 +2373,14 @@ impl Workspace {
                     }
                     Some((first as f32 * step).min(max))
                 };
-                if let Some(x) = x {
+                if let Some(x) = x
+                    && std::mem::take(&mut self.tab_realign)
+                {
+                    // In sight all along, so it moves there.
+                    let max = f32::from(self.tab_scroll.max_offset().width);
+                    self.tab_glide = Some((x.min(max), None));
+                    self.tab_snap = None;
+                } else if let Some(x) = x {
                     self.tab_scroll.set_offset(gpui::point(px(-x), px(0.0)));
                     // A tab sliding in is narrower for a few frames and GPUI
                     // clamps the offset to that: hold it until it sticks.
@@ -1975,6 +2402,12 @@ impl Workspace {
             }
         } else if self.reveal_tab && !resized {
             if let Some(a) = self.active.filter(|&a| a >= pinned).map(|a| a - pinned) {
+                // Closing tabs are still in the strip, before it.
+                let a = a + self
+                    .tab_ghosts
+                    .iter()
+                    .filter(|g| !g.pinned && g.at <= a + pinned)
+                    .count();
                 self.tab_scroll.scroll_to_item(a);
                 // GPUI applies it once the tab has been laid out; until then
                 // ask for one more frame (an idle window draws none).
@@ -1994,51 +2427,50 @@ impl Workspace {
             .flex_shrink()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            // No `gap`: a closing tab's gap closes with it, so each brings
+            // its own (`lead_gap`). A negative margin instead makes the
+            // layout shrink the whole strip.
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
-        let ghost = self.tab_ghost.clone().map(|(at, w, title, name, serial)| {
-            let el = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(8.0))
-                .h(st.px(|m| m.control_height))
-                .pl(px(10.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .rounded(st.px(|m| m.control_radius))
-                .text_size(st.px(|m| m.ui_text))
-                .text_color(st.c(|c| c.muted))
-                .child(
-                    svg()
-                        .path(icon(name))
-                        .size(px(14.0))
-                        .text_color(st.c(|c| c.faint)),
-                )
-                .child(title)
-                .with_animation(
-                    ElementId::NamedInteger("tab-out".into(), serial),
-                    gpui::Animation::new(motion::EXIT_BASE).with_easing(gpui::ease_out_quint()),
-                    // The others slide over as it narrows; no fade.
-                    move |el, v| el.w(px(w * (1.0 - v))),
-                );
-            (at, el)
-        });
-        let mut ghost = ghost;
+        // The gap before the next tab in the strip: none before the first.
+        let mut lead_gap = 0.0;
+        let mut tab_before = false;
+        let drawn_w = self.tab_strip_step(tab_w, st, window);
+        // What there is of the line after the pinned tabs, and its gaps.
+        let line = self.tabs_side(true);
+        let ghosts_of = |pinned: bool| {
+            self.tab_ghosts
+                .iter()
+                .filter(move |g| g.pinned == pinned)
+                .map(|g| (g.at, g.run.left(), tab_ghost(g, st)))
+                .peekable()
+        };
+        let mut ghosts = ghosts_of(false);
+        let mut pin_ghosts = ghosts_of(true);
         let mut pinned_row = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(4.0))
+            // The bar's own gap closes with the last of them.
+            .mr(px(-4.0 * (1.0 - line)))
             .h_full();
         for (ix, tab) in self.tabs.iter().enumerate() {
-            if ghost.as_ref().is_some_and(|g| g.0 == ix)
-                && let Some((_, el)) = ghost.take()
-            {
-                strip = strip.child(el);
+            let growth = self.tab_growth(tab.entity_id());
+            if ix < pinned {
+                while let Some((_, left, el)) = pin_ghosts.next_if(|g| g.0 <= ix) {
+                    pinned_row = pinned_row.child(el.mr(px(4.0 * left)));
+                }
+            }
+            while let Some((_, left, el)) = ghosts.next_if(|g| ix >= pinned && g.0 <= ix) {
+                // After a tab its own gap closes; first in the strip, the
+                // one after it does.
+                let gap = if tab_before { 4.0 * left } else { lead_gap };
+                strip = strip.child(el.ml(px(gap)));
+                if !tab_before {
+                    lead_gap = 4.0 * left;
+                }
             }
             let on = self.active == Some(ix);
             let is_pin = ix < pinned;
@@ -2049,29 +2481,10 @@ impl Workspace {
             // Unsaved: a dot where the close button sits, the close button
             // again under the pointer (as code editors show it).
             let dirty = r.has_unsaved_edits();
-            // The whole file name (the tab truncates it), and the document's
-            // own title when it has a readable one.
-            let name = r.path.file_name().map(|n| n.to_string_lossy().to_string());
-            let name = name.unwrap_or_else(|| title.to_string());
-            let tip = match r.doc_title() {
-                Some(t) => format!("{name} · {t}"),
-                None => name,
-            };
-            let tip = if is_pin {
-                crate::i18n::trf("Pinned · {tip}", &[("tip", &tip)])
-            } else {
-                tip
-            };
+            let tip = tab_tip(r, is_pin);
             // A pinned tab shows a pin, as the sidebar's tab list does, so it
             // reads as pinned and not just as a narrower tab.
             let tab_icon = if is_pin { "pin" } else { tab_icon_for(&r.path) };
-            let animate = self.booted
-                && st.animations
-                && self
-                    .fresh_tabs
-                    .iter()
-                    .any(|(id, at)| *id == tab.entity_id() && at.elapsed() < TAB_FRESH);
-            let tab_id = tab.entity_id().as_u64();
             let tab_el = crate::kbd::stop(div().id(("tab", ix)), st)
                 .group("tab")
                 .relative()
@@ -2092,11 +2505,9 @@ impl Workspace {
                 .pl(px(10.0))
                 .pr(px(6.0))
                 .flex_none()
-                // Crowded: every tab gets an equal share, at least 120 px,
-                // exactly (they tile the strip); otherwise up to 220 px.
-                .when(is_pin, |d| d.w(px(PIN_TAB_W)))
-                .when(!is_pin && crowded, |d| d.w(px(tab_w)))
-                .when(!is_pin && !crowded, |d| d.max_w(px(220.0)))
+                // As wide as each other, whatever their names.
+                .w(px(if is_pin { PIN_TAB_W } else { drawn_w }))
+                .debug_selector(move || format!("tab-{ix}"))
                 .rounded(st.px(|m| m.control_radius))
                 .text_size(st.px(|m| m.ui_text))
                 .text_color(if on {
@@ -2149,7 +2560,7 @@ impl Workspace {
                         .rounded(px(5.0))
                         .invisible()
                         .when(on || dirty, |d| d.visible())
-                        .when((crowded || is_pin) && !on, |d| {
+                        .when((narrow || is_pin) && !on, |d| {
                             d.absolute().right(px(4.0)).bg(st.c(|c| c.bg))
                         })
                         // Over the title on a narrow tab, it's filled with
@@ -2157,7 +2568,7 @@ impl Workspace {
                         // another shade shows. (One group-hover style per
                         // element: both go in this one.)
                         .group_hover("tab", {
-                            let fill = ((crowded || is_pin) && !on)
+                            let fill = ((narrow || is_pin) && !on)
                                 .then(|| st.c(|c| c.bg).blend(st.hover_bg()));
                             move |d| match fill {
                                 Some(c) => d.visible().bg(c),
@@ -2184,27 +2595,36 @@ impl Workspace {
                                 .when(dirty, |d| d.invisible().group_hover("tab", |d| d.visible())),
                         ),
                 );
-            if is_pin {
-                pinned_row = pinned_row.child(tab_el);
-                continue;
-            }
             // A new tab grows open as a closing one narrows away, so the
             // tabs after it and the + button glide aside instead of jumping.
-            strip = strip.child(motion::grow_in(
-                tab_el.when(animate, |d| d.overflow_hidden()),
-                ElementId::NamedInteger("tab-in".into(), tab_id),
-                animate,
-                if crowded { tab_w } else { 220.0 },
-                motion::BASE,
-            ));
+            let full = if is_pin { PIN_TAB_W } else { drawn_w };
+            let tab_el = tab_el.when(growth < 1.0, |d| {
+                d.overflow_hidden().max_w(px(full * growth))
+            });
+            if is_pin {
+                pinned_row = pinned_row.child(tab_el.mr(px(4.0 * growth)));
+                continue;
+            }
+            let gap = if tab_before { 4.0 } else { lead_gap };
+            tab_before = true;
+            strip = strip.child(tab_el.ml(px(gap)));
         }
-        // The last tab closed: its ghost goes at the end.
-        if let Some((_, el)) = ghost {
-            strip = strip.child(el);
-        }
+        pinned_row = pinned_row
+            .children(pin_ghosts.map(|(_, left, el)| el.mr(px(4.0 * left))))
+            // A hairline after them.
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(line))
+                    .h(px(20.0))
+                    .mx(px(2.0 * line))
+                    .bg(st.c(|c| c.line)),
+            );
+        // Closed at the end of the strip: they go after the last tab.
+        strip = strip.children(ghosts.map(|(_, left, el)| el.ml(px(4.0 * left))));
 
         // "All tabs" appears once the strip overflows: a menu of every tab.
-        let overflowing = self.tabs_overflow();
+        let overflowing = crowded && self.tabs_overflow();
         // The open-tab count (Settings › Tabs), placed at the right below.
         let count = (st.tab_count && !self.tabs.is_empty()).then(|| {
             div()
@@ -2234,7 +2654,8 @@ impl Workspace {
         let (hidden_left, hidden_right) = {
             let max = f32::from(self.tab_scroll.max_offset().width);
             let off = -f32::from(self.tab_scroll.offset().x);
-            (overflowing && off > 0.5, overflowing && off < max - 0.5)
+            let more = |px: f32| overflowing && px > TAB_ROUNDING;
+            (more(off), more(max - off))
         };
         let bg = st.c(|c| c.bg);
         let fade = |left: bool| {
@@ -2348,17 +2769,8 @@ impl Workspace {
             (None, None)
         };
         bar = bar
-            // Pinned tabs: always in view, a hairline after them.
-            .when(pinned > 0, |b| {
-                b.child(pinned_row).child(
-                    div()
-                        .flex_none()
-                        .w(px(1.0))
-                        .h(px(20.0))
-                        .mx(px(2.0))
-                        .bg(st.c(|c| c.line)),
-                )
-            })
+            // Pinned tabs: always in view.
+            .when(line > 0.0, |b| b.child(pinned_row))
             .children(arrow_l)
             .child(strip)
             .children(arrow_r)
@@ -2421,7 +2833,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tabs_here = st.tabs == TabsAt::Sidebar && st.shows_tabs();
-        let tabs_panel = tabs_here.then(|| self.vertical_tabs(st, cx));
+        let tabs_panel = tabs_here.then(|| self.vertical_tabs_part(st, cx));
         let Some(reader) = reader.cloned() else {
             // Home with tabs in the sidebar: only the open documents.
             return self.sidebar_frame(tabs_panel, None, st, cx);
@@ -2436,7 +2848,10 @@ impl Workspace {
         }
         if self.side_pane == SidePane::Bookmarks {
             let pane = self.bookmarks_pane(&reader, st, cx);
-            let pane = if reader.read(cx).bookmarks().is_empty() {
+            // The box stays while the last bookmark closes, or it would jump.
+            let none =
+                reader.read(cx).bookmarks().is_empty() && self.bookmarks_leaving.ghosts.is_empty();
+            let pane = if none {
                 pane
             } else {
                 self.with_side_search(pane, st)
@@ -2483,7 +2898,10 @@ impl Workspace {
             Some(v) => v.clone(),
             None => {
                 let ws = cx.entity().downgrade();
-                let v = cx.new(|_| TocView { ws });
+                let v = cx.new(|_| PartView {
+                    ws,
+                    draw: |ws, _, cx| ws.toc_list(cx),
+                });
                 self.toc_view = Some(v.clone());
                 v
             }
@@ -2801,6 +3219,7 @@ impl Workspace {
             r.mark_rows(cx)
         });
         let pdf = reader.read(cx).is_pdf();
+        let rows = self.marks_leaving.with(reader.entity_id(), rows);
         let mut col = div().flex().flex_col().gap(px(1.0)).p(px(8.0));
         let export = |id: &'static str, label: &'static str, csv: bool| {
             let reader = reader.clone();
@@ -2846,7 +3265,11 @@ impl Workspace {
                     )),
             );
         }
-        for (ix, row) in rows.into_iter().enumerate() {
+        // Its place among the rows that stay.
+        let mut at = 0;
+        for (ix, (row, leaving)) in rows.into_iter().enumerate() {
+            let here = at;
+            at += usize::from(leaving.is_none());
             let page = row.page;
             let jump = reader.clone();
             let dot = match row.colour {
@@ -2962,6 +3385,7 @@ impl Workspace {
             let delete = match row.source {
                 crate::reader::MarkSource::Kitab(local) => {
                     let r = reader.clone();
+                    let gone = row.clone();
                     Some(
                         div()
                             .id(("mark-del", ix))
@@ -2983,10 +3407,14 @@ impl Workspace {
                                     .size(px(12.0))
                                     .text_color(st.c(|c| c.muted)),
                             )
-                            .on_click(move |_, _, cx| {
+                            .on_click(cx.listener(move |ws, _, _, cx| {
                                 cx.stop_propagation();
+                                if Style::get(cx).animations {
+                                    ws.marks_leaving.leave(r.entity_id(), here, gone.clone());
+                                }
                                 r.update(cx, |r, cx| r.delete_mark(local, cx));
-                            }),
+                                cx.notify();
+                            })),
                     )
                 }
                 crate::reader::MarkSource::File { page, index } => {
@@ -3029,74 +3457,73 @@ impl Workspace {
                     )
                 }
             };
-            col = col.child(
-                div()
-                    .id(("mark-row", ix))
-                    .cursor_pointer()
-                    .group("mark-row")
-                    .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(st.px(|m| m.control_radius))
-                    .hover(|d| d.bg(st.hover_bg()))
-                    .on_click(move |_, _, cx| jump.update(cx, |r, cx| r.jump_to(page, cx)))
-                    .child(
-                        div()
-                            .mt(px(4.0))
-                            .size(px(10.0))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(dot),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_size(st.px(|m| m.ui_text))
-                                    .text_color(st.c(|c| c.text))
-                                    .child(row.kind.clone())
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(st.c(|c| c.faint))
-                                            .child(format!("{}", page + 1)),
-                                    ),
-                            )
-                            .children(row.text.map(|t| {
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(st.c(|c| c.muted))
-                                    .line_height(px(MARK_TEXT_LINE))
-                                    // Three lines by height, not `line_clamp`:
-                                    // gpui caches wrapped text without its
-                                    // line limit, so after a clamp "Show
-                                    // more" would get the clamped layout back.
-                                    .when(!expanded, |d| {
-                                        d.max_h(px(MARK_TEXT_LINE * 3.0)).overflow_hidden()
-                                    })
-                                    .child(t)
-                            }))
-                            .children(more)
-                            .children(pending.map(|p| {
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(st.c(|c| c.faint))
-                                    .child(p)
-                            }))
-                            .children(revert),
-                    )
-                    .children(edit)
-                    .children(delete),
-            );
+            let el = div()
+                .id(("mark-row", ix))
+                .cursor_pointer()
+                .group("mark-row")
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(st.px(|m| m.control_radius))
+                .hover(|d| d.bg(st.hover_bg()))
+                .on_click(move |_, _, cx| jump.update(cx, |r, cx| r.jump_to(page, cx)))
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .size(px(10.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(dot),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(st.px(|m| m.ui_text))
+                                .text_color(st.c(|c| c.text))
+                                .child(row.kind.clone())
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(st.c(|c| c.faint))
+                                        .child(format!("{}", page + 1)),
+                                ),
+                        )
+                        .children(row.text.map(|t| {
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(st.c(|c| c.muted))
+                                .line_height(px(MARK_TEXT_LINE))
+                                // Three lines by height, not `line_clamp`:
+                                // gpui caches wrapped text without its
+                                // line limit, so after a clamp "Show
+                                // more" would get the clamped layout back.
+                                .when(!expanded, |d| {
+                                    d.max_h(px(MARK_TEXT_LINE * 3.0)).overflow_hidden()
+                                })
+                                .child(t)
+                        }))
+                        .children(more)
+                        .children(pending.map(|p| {
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(st.c(|c| c.faint))
+                                .child(p)
+                        }))
+                        .children(revert),
+                )
+                .children(edit)
+                .children(delete);
+            col = col.child(self.marks_leaving.row(el, here, leaving));
         }
         col.into_any_element()
     }
@@ -3122,6 +3549,7 @@ impl Workspace {
             .filter(|b| side_search::matches(&b.title, &query))
             .cloned()
             .collect();
+        let rows = self.bookmarks_leaving.with(reader.entity_id(), rows);
         let mut col = div().flex().flex_col().gap(px(1.0)).p(px(8.0));
         if rows.is_empty() && !all.is_empty() {
             col = col.child(
@@ -3133,7 +3561,7 @@ impl Workspace {
                     .child(crate::i18n::tr("No bookmarks match.")),
             );
         }
-        if all.is_empty() {
+        if all.is_empty() && rows.is_empty() {
             let hint = if can {
                 crate::i18n::tr("No bookmarks. Press Ctrl+D on a page to add one.")
             } else {
@@ -3148,76 +3576,85 @@ impl Workspace {
                     .child(hint),
             );
         }
-        for (ix, b) in rows.into_iter().enumerate() {
+        // Its place among the rows that stay.
+        let mut at = 0;
+        for (ix, (b, leaving)) in rows.into_iter().enumerate() {
+            let here = at;
+            at += usize::from(leaving.is_none());
+            let gone = b.clone();
             let page = b.page;
             let on = page == current;
             let (jump, del) = (reader.clone(), reader.clone());
-            col = col.child(
-                div()
-                    .id(("bm-row", ix))
-                    .group("bm-row")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .h(st.px(|m| m.list_row))
-                    .px(px(8.0))
-                    .rounded(st.px(|m| m.control_radius))
-                    .text_size(st.px(|m| m.ui_text))
-                    .text_color(if on {
-                        st.c(|c| c.text)
-                    } else {
-                        st.c(|c| c.muted)
-                    })
-                    .when(on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
-                    .hover(|d| {
-                        d.bg(if on { st.raised_hover() } else { st.hover_bg() })
-                            .text_color(st.c(|c| c.text))
-                    })
-                    .on_click(move |_, _, cx| jump.update(cx, |r, cx| r.jump_to(page, cx)))
-                    .child(
-                        svg()
-                            .path(icon("bookmark"))
-                            .size(px(13.0))
-                            .flex_none()
-                            .text_color(st.c(|c| c.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .when(b.title.trim().is_empty(), |d| {
-                                d.italic().text_color(st.c(|c| c.faint))
-                            })
-                            .child(untitled(b.title, crate::i18n::tr("Untitled bookmark"))),
-                    )
-                    .child(
-                        div()
-                            .id(("bm-del", ix))
-                            .size(px(22.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.0))
-                            .opacity(0.0)
-                            .group_hover("bm-row", |s| s.opacity(1.0))
-                            .hover(|d| d.bg(st.c(|c| c.raised)))
-                            .tip(crate::i18n::tr("Remove bookmark"))
-                            .child(
-                                svg()
-                                    .path(icon("close"))
-                                    .size(px(12.0))
-                                    .text_color(st.c(|c| c.muted)),
-                            )
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                del.update(cx, |r, cx| r.remove_bookmark(page, cx));
-                            }),
-                    ),
-            );
+            let el = div()
+                .id(("bm-row", ix))
+                .group("bm-row")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(st.px(|m| m.list_row))
+                .px(px(8.0))
+                .rounded(st.px(|m| m.control_radius))
+                .text_size(st.px(|m| m.ui_text))
+                .text_color(if on {
+                    st.c(|c| c.text)
+                } else {
+                    st.c(|c| c.muted)
+                })
+                .when(on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
+                .hover(|d| {
+                    d.bg(if on { st.raised_hover() } else { st.hover_bg() })
+                        .text_color(st.c(|c| c.text))
+                })
+                .on_click(move |_, _, cx| jump.update(cx, |r, cx| r.jump_to(page, cx)))
+                .child(
+                    svg()
+                        .path(icon("bookmark"))
+                        .size(px(13.0))
+                        .flex_none()
+                        .text_color(st.c(|c| c.accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(b.title.trim().is_empty(), |d| {
+                            d.italic().text_color(st.c(|c| c.faint))
+                        })
+                        .child(untitled(b.title, crate::i18n::tr("Untitled bookmark"))),
+                )
+                .child(
+                    div()
+                        .id(("bm-del", ix))
+                        .size(px(22.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .opacity(0.0)
+                        .group_hover("bm-row", |s| s.opacity(1.0))
+                        .hover(|d| d.bg(st.c(|c| c.raised)))
+                        .tip(crate::i18n::tr("Remove bookmark"))
+                        .child(
+                            svg()
+                                .path(icon("close"))
+                                .size(px(12.0))
+                                .text_color(st.c(|c| c.muted)),
+                        )
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            if Style::get(cx).animations {
+                                ws.bookmarks_leaving
+                                    .leave(del.entity_id(), here, gone.clone());
+                            }
+                            del.update(cx, |r, cx| r.remove_bookmark(page, cx));
+                            cx.notify();
+                        })),
+                );
+            col = col.child(self.bookmarks_leaving.row(el, here, leaving));
         }
         col.into_any_element()
     }
@@ -3449,26 +3886,106 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// [`Workspace::vertical_tabs`], reused from the last frame while what it
+    /// shows is the same.
+    fn vertical_tabs_part(&mut self, st: &Style, cx: &mut Context<Self>) -> AnyElement {
+        use std::hash::{Hash, Hasher};
+        let n = self.tabs.len();
+        if n == 0 {
+            return self.vertical_tabs(st, cx);
+        }
+        let moving = self.tabs_step(st);
+        let mut key = self.tabs_key(true, cx);
+        for t in &self.tabs {
+            t.read(cx).doc_title().hash(&mut key);
+        }
+        // Drawn again at each step of the way, and once at the end of it.
+        moving.then(std::time::Instant::now).hash(&mut key);
+        let key = key.finish();
+        // A reused view has to be told its height: the rows, the line after
+        // the pinned ones, the gaps, the foot and the border.
+        // Rows opening and closing count for as much as there is of them.
+        let there = self.tabs.iter().map(|t| self.tab_growth(t.entity_id()));
+        let going = self.tab_ghosts.iter().map(|g| g.run.left());
+        let rows: f32 = there.chain(going).sum();
+        let line = self.tabs_side(true).min(self.tabs_side(false));
+        let height = (rows * (st.m().list_row + VTABS_GAP) + line * (9.0 + VTABS_GAP) + 6.0 + 1.0)
+            .min(VTABS_MAX);
+        let part = self.vtabs_part.show(
+            key,
+            |ws, _, cx| {
+                #[cfg(test)]
+                {
+                    ws.vtabs_part.draws += 1;
+                }
+                let st = Style::get(cx).clone();
+                filling(ws.vertical_tabs(&st, cx))
+            },
+            cx,
+        );
+        div()
+            .flex_none()
+            .w_full()
+            .h(px(height + VTABS_FOOT))
+            .debug_selector(|| "vtabs-room".into())
+            .child(part)
+            .children(moving.then(motion::next_frame))
+            .into_any_element()
+    }
+
     /// Open documents as a list (tabs in the sidebar): title, the page you are
     /// on, a close button on hover. Middle-click closes, right-click is the tab menu.
     fn vertical_tabs(&mut self, st: &Style, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().flex().flex_col().gap(px(2.0)).px(px(8.0)).pb(px(8.0));
+        // Each row brings the gap after it, which closes with it.
+        let mut list = div().flex().flex_col().px(px(8.0)).pb(px(6.0));
+        let row_h = st.m().list_row;
+        let empty = self.tabs.is_empty();
+        let ghosts_of = |pinned: bool| {
+            self.tab_ghosts
+                .iter()
+                .filter(move |g| g.pinned == pinned && !empty)
+                .map(|g| (g.at, vtab_ghost(g, st)))
+                .peekable()
+        };
+        let mut pin_ghosts = ghosts_of(true);
+        let mut ghosts = ghosts_of(false);
+        // The line between the pinned tabs and the others.
+        let part = self.tabs_side(true).min(self.tabs_side(false));
+        let line = || {
+            (part > 0.0).then(|| {
+                div()
+                    .flex_none()
+                    .h(px(part))
+                    .mx(px(6.0))
+                    .mt(px(4.0 * part))
+                    .mb(px((4.0 + VTABS_GAP) * part))
+                    .bg(st.c(|c| c.line))
+            })
+        };
+        let pins = self.pinned_n.min(self.tabs.len());
         for (ix, tab) in self.tabs.iter().enumerate() {
             let on = self.active == Some(ix);
-            let is_pin = ix < self.pinned_n;
-            if ix > 0 && ix == self.pinned_n {
-                list = list.child(
-                    div()
-                        .h(px(1.0))
-                        .mx(px(6.0))
-                        .my(px(4.0))
-                        .bg(st.c(|c| c.line)),
-                );
+            let is_pin = ix < pins;
+            let growth = self.tab_growth(tab.entity_id());
+            if is_pin {
+                while let Some((_, el)) = pin_ghosts.next_if(|g| g.0 <= ix) {
+                    list = list.child(el);
+                }
+            } else {
+                if ix == pins {
+                    list = list
+                        .children(pin_ghosts.by_ref().map(|(_, el)| el))
+                        .children(line());
+                }
+                while let Some((_, el)) = ghosts.next_if(|g| g.0 <= ix) {
+                    list = list.child(el);
+                }
             }
             let side = !on && self.tools.split.as_ref() == Some(tab);
             let r = tab.read(cx);
             let title = r.title();
             let vdirty = r.has_unsaved_edits();
+            let tip = tab_tip(r, is_pin);
             let where_ = (r.status == crate::reader::Status::Open)
                 .then(|| format!("{}/{}", r.current_page() + 1, r.page_count()));
             list = list.child(
@@ -3479,7 +3996,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .h(st.px(|m| m.list_row))
+                    .flex_none()
+                    .h(px(row_h * growth))
+                    .mb(px(VTABS_GAP * growth))
+                    .when(growth < 1.0, |d| d.overflow_hidden().opacity(growth))
+                    .debug_selector(move || format!("vtab-{ix}"))
                     .pl(px(10.0))
                     .pr(px(6.0))
                     .rounded(st.px(|m| m.control_radius))
@@ -3495,6 +4016,7 @@ impl Workspace {
                         d.bg(if on { st.raised_hover() } else { st.hover_bg() })
                             .text_color(st.c(|c| c.text))
                     })
+                    .tip(tip)
                     .on_click(cx.listener(move |ws, _, window, cx| ws.activate(ix, window, cx)))
                     .on_mouse_up(
                         MouseButton::Middle,
@@ -3557,6 +4079,11 @@ impl Workspace {
                     ),
             );
         }
+        list = list.children(pin_ghosts.map(|(_, el)| el));
+        if pins == self.tabs.len() {
+            list = list.children(line());
+        }
+        list = list.children(ghosts.map(|(_, el)| el));
         if self.tabs.is_empty() {
             list = list.child(
                 div()
@@ -3569,12 +4096,13 @@ impl Workspace {
         }
         div()
             .id("vtabs")
+            .debug_selector(|| "vtabs".into())
             .flex_none()
-            .max_h(px(300.0))
+            .max_h(px(VTABS_MAX))
             .overflow_y_scroll()
             .border_b_1()
             .border_color(st.c(|c| c.line))
-            .mb(px(4.0))
+            .mb(px(VTABS_FOOT))
             .child(list)
             .into_any_element()
     }
@@ -4532,16 +5060,73 @@ fn outline_hash(items: &[OutlineItem]) -> u64 {
     h.finish()
 }
 
-/// The sidebar's contents list as its own view (see `Workspace::toc_view`).
-pub(crate) struct TocView {
+/// Draws a part of the window.
+type DrawPart = fn(&mut Workspace, &mut Window, &mut Context<Workspace>) -> AnyElement;
+
+/// A part of the window as its own view (see `Workspace::toc_view`).
+pub(crate) struct PartView {
     ws: gpui::WeakEntity<Workspace>,
+    draw: DrawPart,
 }
 
-impl Render for TocView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for PartView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let draw = self.draw;
+        // Drawn after `Workspace::render` returns, so outside its frame
+        // guard: a panic here leaves the part empty for the frame.
         self.ws
-            .update(cx, |ws, cx| ws.toc_list(cx))
+            .update(cx, |ws, cx| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(ws, window, cx)))
+                    .unwrap_or_else(|_| div().into_any_element())
+            })
             .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+/// `el` as wide as its part. A reused view is laid out on its own, not in its
+/// parent: left to itself, the title bar was as wide as all its tabs.
+fn filling(el: AnyElement) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(el)
+        .into_any_element()
+}
+
+/// A part's view, and what it last showed: it's drawn again when that
+/// changes, and reused while it doesn't.
+#[derive(Default)]
+struct Part {
+    view: Option<Entity<PartView>>,
+    key: Option<u64>,
+    /// Times it was drawn afresh (window_tests.rs).
+    #[cfg(test)]
+    draws: u32,
+    /// Never reused, to measure what reusing it saves.
+    #[cfg(test)]
+    afresh: bool,
+}
+
+impl Part {
+    /// The part, filling its parent. `key` stands for all that `draw` reads.
+    fn show(&mut self, key: u64, draw: DrawPart, cx: &mut Context<Workspace>) -> AnyElement {
+        let ws = cx.entity().downgrade();
+        let view = self
+            .view
+            .get_or_insert_with(|| cx.new(|_| PartView { ws, draw }))
+            .clone();
+        let view = gpui::AnyView::from(view);
+        #[cfg(test)]
+        if self.afresh {
+            return view.into_any_element();
+        }
+        if self.key.replace(key) == Some(key) {
+            view.cached(gpui::StyleRefinement::default().size_full())
+                .into_any_element()
+        } else {
+            view.into_any_element()
+        }
     }
 }
 
@@ -4665,6 +5250,10 @@ impl Workspace {
         #[cfg(debug_assertions)]
         debug_panic();
         self.own_buttons = own_window_buttons(window);
+        #[cfg(test)]
+        {
+            self.own_buttons &= !self.framed;
+        }
         let st = Style::get(cx).clone();
         kitab_os::trace::mark("frame");
         if let Some(last) = &self.ui_trace {
@@ -4721,7 +5310,8 @@ impl Workspace {
                 .into_any_element();
         }
         let side_tabs = st.tabs == TabsAt::Sidebar;
-        let title_bar = (!side_tabs && st.shows_tabs()).then(|| self.title_bar(&st, window, cx));
+        let title_bar =
+            (!side_tabs && st.shows_tabs()).then(|| self.title_bar_part(&st, window, cx));
         // Under the title bar, and away with it in focus mode.
         let menu_bar = title_bar.as_ref().and_then(|_| self.menu_bar(&st, cx));
         // A data or text file in its editor has no contents or pages to
@@ -5394,6 +5984,7 @@ impl Workspace {
             return;
         }
         let to = self.pinned_n;
+        self.regrow_tab(ix, to, cx);
         self.move_tab(ix, to);
         self.pinned_n += 1;
         self.reveal_tab = true;
@@ -5407,6 +5998,7 @@ impl Workspace {
             return;
         }
         let to = self.pinned_n - 1;
+        self.regrow_tab(ix, to, cx);
         self.move_tab(ix, to);
         self.pinned_n -= 1;
         self.reveal_tab = true;
@@ -5431,6 +6023,28 @@ impl Workspace {
             );
         } else {
             self.pin_tab(ix, cx);
+        }
+    }
+
+    /// Tab `from` is about to be pinned or unpinned, to place `to`: its old
+    /// place closes while it grows into the new one.
+    fn regrow_tab(&mut self, from: usize, to: usize, cx: &App) {
+        let place = self.tab_ghosts.partition_point(|g| g.at <= from);
+        for g in &mut self.tab_ghosts {
+            if to <= from && (to..=from).contains(&g.at) {
+                g.at += 1;
+            } else if (from + 1..=to).contains(&g.at) {
+                g.at -= 1;
+            }
+        }
+        // Pinned, the tab after it stays where it is; unpinned, those after
+        // it move up one.
+        let at = if from < self.pinned_n { from } else { from + 1 };
+        self.leave_ghost(from, at, place, cx);
+        if Style::get(cx).animations {
+            let id = self.tabs[from].entity_id();
+            self.fresh_tabs.retain(|(i, _)| *i != id);
+            self.fresh_tabs.push((id, motion::Run::moved()));
         }
     }
 
@@ -5942,6 +6556,7 @@ impl Workspace {
             serial: self.menu_serial,
             width,
             hi: None,
+            scroll: Default::default(),
         });
         window.focus(&self.overlay_focus);
         cx.notify();
@@ -5954,7 +6569,7 @@ impl Workspace {
         };
         match key {
             "down" | "up" => {
-                m.hi = m.step(key == "down");
+                m.pick(key == "down");
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -5980,7 +6595,7 @@ impl Workspace {
     /// buttons tab stops (`kbd`), so it moves focus on the next frame.
     fn move_focus(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.menu.as_mut() {
-            m.hi = m.step(next);
+            m.pick(next);
             cx.notify();
             return;
         }
@@ -7775,6 +8390,44 @@ impl Workspace {
     ) {
         let st = Style::get(cx);
         let current = st.md_custom.then(|| st.md_font.clone());
+        let set = |s: &mut Style, font: &str| {
+            s.md_font = font.into();
+            s.md_custom = true;
+        };
+        self.font_menu(at, current, set, window, cx);
+    }
+
+    /// Settings › Reading › Books › Other font: the same list (GitHub #220).
+    pub(crate) fn book_font_menu(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use kitab_core::{BookFace, FontName};
+        let current = match Style::get(cx).book_style.face {
+            BookFace::Other(name) => Some(name.as_str().to_string()),
+            _ => None,
+        };
+        let set = |s: &mut Style, font: &str| {
+            if let Some(name) = FontName::new(font) {
+                s.book_font = font.into();
+                s.book_style.face = BookFace::Other(name);
+            }
+        };
+        self.font_menu(at, current, set, window, cx);
+    }
+
+    /// Every font on the computer, `current` checked; `set` takes the one
+    /// picked.
+    fn font_menu(
+        &mut self,
+        at: Point<Pixels>,
+        current: Option<String>,
+        set: fn(&mut Style, &str),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut items = Vec::new();
         for name in font_names(cx) {
             let checked = current.as_deref() == Some(name.as_str());
@@ -7783,14 +8436,7 @@ impl Workspace {
                 MenuItem::new(
                     name,
                     self.on_ws(cx, move |ws, _, cx| {
-                        let pick = pick.clone();
-                        ws.change_style(
-                            &move |s: &mut Style| {
-                                s.md_font = pick.clone();
-                                s.md_custom = true;
-                            },
-                            cx,
-                        )
+                        ws.change_style(&|s: &mut Style| set(s, &pick), cx)
                     }),
                 )
                 .checked(checked),
@@ -8346,6 +8992,7 @@ impl Workspace {
         if self.tools.split.as_ref() == Some(t) {
             self.tools.split = None;
         }
+        self.used_tabs.retain(|u| *u != t.entity_id());
         t.update(cx, |r, cx| r.save_now(cx));
         for image in t.update(cx, |r, _| r.release_all()) {
             let _ = window.drop_image(image);
@@ -8880,6 +9527,99 @@ pub(crate) fn format_icon(path: &std::path::Path) -> &'static str {
     tab_icon_for(path)
 }
 
+/// [`tab_ghost`] in the sidebar's list: the row's height closes.
+fn vtab_ghost(g: &TabGhost, st: &Style) -> gpui::Div {
+    let left = g.run.left();
+    let row = st.m().list_row;
+    div()
+        .flex_none()
+        .h(px(row * left))
+        .mb(px(VTABS_GAP * left))
+        .opacity(left)
+        .overflow_hidden()
+        .rounded(st.px(|m| m.control_radius))
+        .when(g.on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(row))
+                .pl(px(10.0))
+                .pr(px(6.0))
+                .text_size(st.px(|m| m.ui_text))
+                .text_color(if g.on {
+                    st.c(|c| c.text)
+                } else {
+                    st.c(|c| c.muted)
+                })
+                .child(
+                    svg()
+                        .path(icon(g.icon))
+                        .flex_none()
+                        .size(px(14.0))
+                        .text_color(if g.on {
+                            st.c(|c| c.accent)
+                        } else {
+                            st.c(|c| c.faint)
+                        }),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(g.title.clone())),
+        )
+}
+
+/// A closed tab for one frame of its way out, laid out as the tab was.
+fn tab_ghost(g: &TabGhost, st: &Style) -> gpui::Div {
+    let v = g.run.gone();
+    let faint = st.c(|c| c.faint);
+    div()
+        .flex_none()
+        .w(px(g.width * (1.0 - v)))
+        .opacity(1.0 - v)
+        .overflow_hidden()
+        .debug_selector(|| "tab-ghost".into())
+        .rounded(st.px(|m| m.control_radius))
+        .when(g.on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
+        .child(
+            // Its own width all along: the outer one clips it (padding there
+            // would keep it from narrowing to nothing).
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w(px(g.width))
+                .h(st.px(|m| m.control_height))
+                .pl(px(10.0))
+                .pr(px(6.0))
+                .text_size(st.px(|m| m.ui_text))
+                .text_color(if g.on {
+                    st.c(|c| c.text)
+                } else {
+                    st.c(|c| c.muted)
+                })
+                .child(
+                    svg()
+                        .path(icon(g.icon))
+                        .flex_none()
+                        .size(px(14.0))
+                        .text_color(if g.on { st.c(|c| c.accent) } else { faint }),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(g.title.clone()))
+                // The close button's room, so the title stays as it was.
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .when(g.on, |d| {
+                            d.child(svg().path(icon("close")).size(px(11.0)).text_color(faint))
+                        }),
+                ),
+        )
+}
+
 /// A tab's unsaved mark: a dot in its close button's place, gone while the
 /// pointer is over the tab (`group`), when the close button shows instead.
 fn unsaved_dot(group: &'static str, st: &Style) -> gpui::Div {
@@ -8896,6 +9636,22 @@ fn unsaved_dot(group: &'static str, st: &Style) -> gpui::Div {
                 .rounded_full()
                 .bg(st.c(|c| c.text).opacity(0.75)),
         )
+}
+
+/// A tab's tooltip: the whole file name (the tab truncates it), and the
+/// document's own title when it has a readable one.
+fn tab_tip(r: &Reader, pinned: bool) -> String {
+    let name = r.path.file_name().map(|n| n.to_string_lossy().to_string());
+    let name = name.unwrap_or_else(|| r.title().to_string());
+    let tip = match r.doc_title() {
+        Some(t) => format!("{name} · {t}"),
+        None => name,
+    };
+    if pinned {
+        crate::i18n::trf("Pinned · {tip}", &[("tip", &tip)])
+    } else {
+        tip
+    }
 }
 
 fn tab_icon_for(path: &std::path::Path) -> &'static str {
@@ -8973,6 +9729,13 @@ mod tab_icon_tests {
 const MAX_PINNED: usize = 3;
 /// A pinned tab's width: its icon and the start of its title.
 const PIN_TAB_W: f32 = 120.0;
+/// A tab's width, and the least it shrinks to when they don't all fit.
+const TAB_W: f32 = 220.0;
+const TAB_W_MIN: f32 = 120.0;
+/// Kept back from the room the title bar works out for its tabs.
+const TAB_ROOM_SPARE: f32 = 8.0;
+/// How far whole device pixels can put the strip off: not tabs out of sight.
+const TAB_ROUNDING: f32 = 2.0;
 
 /// Where the tab at `a` is after the tab at `from` moved to `to`.
 fn moved_index(a: usize, from: usize, to: usize) -> usize {
